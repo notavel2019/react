@@ -84,6 +84,24 @@ jobs:
             echo "has_release_key=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Restore Firebase google-services.json (if configured in Secrets)
+        shell: bash
+        env:
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [[ -n "$GOOGLE_SERVICES_JSON_BASE64" ]]; then
+            echo "$GOOGLE_SERVICES_JSON_BASE64" | tr -d '\r\n' | base64 -d > app/google-services.json
+            echo "Restored app/google-services.json from GOOGLE_SERVICES_JSON_BASE64"
+          elif [[ -n "$GOOGLE_SERVICES_JSON" ]]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
+            echo "Restored app/google-services.json from GOOGLE_SERVICES_JSON"
+          elif [[ -f app/google-services.json ]]; then
+            echo "Using existing app/google-services.json"
+          else
+            echo "::warning::app/google-services.json is missing. Add GOOGLE_SERVICES_JSON to GitHub Actions Secrets so Google Sign-In and Firestore work in the built APK/AAB."
+          fi
+
       - name: Build Release AAB (Google Play) & APK (signed)
         if: steps.keystore.outputs.has_release_key == 'true'
         env:

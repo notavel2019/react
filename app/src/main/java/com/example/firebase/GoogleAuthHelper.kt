@@ -1,5 +1,6 @@
 package com.example.firebase
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.util.Log
@@ -11,11 +12,11 @@ import androidx.credentials.GetCredentialResponse
 import androidx.credentials.exceptions.GetCredentialCancellationException
 import androidx.credentials.exceptions.GetCredentialException
 import androidx.credentials.exceptions.NoCredentialException
-import com.example.R
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.auth.auth
@@ -40,8 +41,25 @@ object GoogleAuthHelper {
 
     private const val TAG = "Auth"
 
+    @SuppressLint("DiscouragedApi")
+    private fun resolveWebClientId(context: Context): String? {
+        val resId = context.resources.getIdentifier(
+            "default_web_client_id",
+            "string",
+            context.packageName
+        )
+        if (resId == 0) return null
+        return runCatching { context.getString(resId) }
+            .getOrNull()
+            ?.takeIf { it.isNotBlank() }
+    }
+
     suspend fun attemptAutoSignIn(activity: Activity): GoogleSignInOutcome {
-        val webClientId = activity.getString(R.string.default_web_client_id)
+        if (FirebaseApp.getApps(activity).isEmpty()) {
+            return GoogleSignInOutcome.NoSavedAccount
+        }
+        val webClientId = resolveWebClientId(activity)
+            ?: return GoogleSignInOutcome.NoSavedAccount
         val credentialManager = CredentialManager.create(activity)
         val autoOption = GetGoogleIdOption.Builder()
             .setServerClientId(webClientId)
@@ -72,7 +90,14 @@ object GoogleAuthHelper {
     }
 
     suspend fun onGoogleSignInClicked(activity: Activity): GoogleSignInOutcome {
-        val webClientId = activity.getString(R.string.default_web_client_id)
+        if (FirebaseApp.getApps(activity).isEmpty()) {
+            return GoogleSignInOutcome.Error(
+                "Configuração Firebase (google-services.json) ausente neste build. Adicione o segredo GOOGLE_SERVICES_JSON no GitHub Actions."
+            )
+        }
+        val webClientId = resolveWebClientId(activity) ?: return GoogleSignInOutcome.Error(
+            "Configuração do Login Google (default_web_client_id) ausente neste build. Verifique o google-services.json no GitHub Actions."
+        )
         val credentialManager = CredentialManager.create(activity)
         val signInOption = GetSignInWithGoogleOption.Builder(webClientId)
             .build()
@@ -134,7 +159,9 @@ object GoogleAuthHelper {
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to clear CredentialManager state during signOut", e)
             }
-            Firebase.auth.signOut()
+            if (FirebaseApp.getApps(context).isNotEmpty()) {
+                Firebase.auth.signOut()
+            }
         }
     }
 }
