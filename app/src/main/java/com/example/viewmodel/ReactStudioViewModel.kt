@@ -714,13 +714,24 @@ class ReactStudioViewModel(
     fun updatePipOverlayTransform(
         deltaXFraction: Float,
         deltaYFraction: Float,
-        zoomFactor: Float
+        zoomFactor: Float,
+        minCenterX: Float = 0.14f,
+        maxCenterX: Float = 0.86f,
+        minCenterY: Float = 0.16f,
+        maxCenterY: Float = 0.62f,
+        maxWidthFraction: Float = 0.68f
     ) {
         _uiState.update { state ->
             val current = state.pipOverlay
-            val newWidth = (current.widthFraction * zoomFactor).coerceIn(0.22f, 0.70f)
-            val newCenterX = (current.centerXFraction + deltaXFraction).coerceIn(0.10f, 0.90f)
-            val newCenterY = (current.centerYFraction + deltaYFraction).coerceIn(0.12f, 0.84f)
+            val safeMaxW = maxWidthFraction.coerceIn(0.22f, 0.68f)
+            val safeMinX = minCenterX.coerceIn(0.05f, 0.95f)
+            val safeMaxX = maxCenterX.coerceIn(safeMinX, 0.95f)
+            val safeMinY = minCenterY.coerceIn(0.05f, 0.95f)
+            val safeMaxY = maxCenterY.coerceIn(safeMinY, 0.95f)
+
+            val newWidth = (current.widthFraction * zoomFactor).coerceIn(0.22f, safeMaxW)
+            val newCenterX = (current.centerXFraction + deltaXFraction).coerceIn(safeMinX, safeMaxX)
+            val newCenterY = (current.centerYFraction + deltaYFraction).coerceIn(safeMinY, safeMaxY)
             state.copy(
                 pipOverlay = current.copy(
                     centerXFraction = newCenterX,
@@ -731,13 +742,49 @@ class ReactStudioViewModel(
         }
     }
 
+    fun clampPipOverlayToBounds(
+        minCenterX: Float,
+        maxCenterX: Float,
+        minCenterY: Float,
+        maxCenterY: Float,
+        maxWidthFraction: Float
+    ) {
+        _uiState.update { state ->
+            val current = state.pipOverlay
+            val safeMaxW = maxWidthFraction.coerceIn(0.22f, 0.68f)
+            val safeMinX = minCenterX.coerceIn(0.05f, 0.95f)
+            val safeMaxX = maxCenterX.coerceIn(safeMinX, 0.95f)
+            val safeMinY = minCenterY.coerceIn(0.05f, 0.95f)
+            val safeMaxY = maxCenterY.coerceIn(safeMinY, 0.95f)
+
+            val clampedW = current.widthFraction.coerceIn(0.22f, safeMaxW)
+            val clampedX = current.centerXFraction.coerceIn(safeMinX, safeMaxX)
+            val clampedY = current.centerYFraction.coerceIn(safeMinY, safeMaxY)
+            if (
+                abs(clampedW - current.widthFraction) < 0.001f &&
+                abs(clampedX - current.centerXFraction) < 0.001f &&
+                abs(clampedY - current.centerYFraction) < 0.001f
+            ) {
+                state
+            } else {
+                state.copy(
+                    pipOverlay = current.copy(
+                        centerXFraction = clampedX,
+                        centerYFraction = clampedY,
+                        widthFraction = clampedW
+                    )
+                )
+            }
+        }
+    }
+
     fun resetPipOverlay() {
         _uiState.update { state ->
-            val defaultWidth = if (state.layoutMode == ReactLayoutMode.PIP_CUTOUT) 0.44f else 0.36f
+            val defaultWidth = if (state.layoutMode == ReactLayoutMode.PIP_CUTOUT) 0.42f else 0.35f
             state.copy(
                 pipOverlay = PipCameraOverlayState(
                     centerXFraction = 0.74f,
-                    centerYFraction = 0.56f,
+                    centerYFraction = 0.36f,
                     widthFraction = defaultWidth
                 )
             )
@@ -745,6 +792,10 @@ class ReactStudioViewModel(
     }
 
     fun toggleCameraLens() {
+        if (_uiState.value.isRecording) {
+            showStatusToast("Finalize a gravação atual para trocar de câmera.")
+            return
+        }
         _uiState.update {
             val nextFront = !it.isFrontCamera
             it.copy(

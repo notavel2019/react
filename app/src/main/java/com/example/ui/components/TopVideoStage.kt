@@ -74,6 +74,11 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -122,9 +127,23 @@ fun TopVideoStage(
     onToggleGrid: () -> Unit,
     onResetFraming: () -> Unit,
     bottomOverlayPadding: Dp = 0.dp,
+    pipOverlayContent: (@Composable (safeTopPx: Float, safeBottomPx: Float) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val isInstagramEmbed = uiState.sourceVideoType == VideoSourceType.INSTAGRAM_EMBED
+    val density = LocalDensity.current
+    val statusBarTopPx = with(density) { WindowInsets.statusBars.asPaddingValues().calculateTopPadding().toPx() }
+    val bottomOverlayPaddingPx = with(density) { bottomOverlayPadding.toPx() }
+    var topHeaderHeightPx by remember { mutableIntStateOf(0) }
+    var bottomDeckHeightPx by remember { mutableIntStateOf(0) }
+
+    val effectiveSafeTopPx = if (uiState.sourceVideoUri != null && topHeaderHeightPx > 0) {
+        topHeaderHeightPx.toFloat()
+    } else {
+        statusBarTopPx + with(density) { 58.dp.toPx() }
+    }
+    val hasBottomDeck = uiState.sourceVideoUri != null && (uiState.isFramingMode || !isInstagramEmbed)
+    val effectiveSafeBottomPx = bottomOverlayPaddingPx + if (hasBottomDeck) bottomDeckHeightPx.toFloat() else 0f
 
     Box(
         modifier = modifier
@@ -139,7 +158,10 @@ fun TopVideoStage(
                 bottomOverlayPadding = bottomOverlayPadding,
                 onPickVideo = onPickVideo,
                 onOpenUrlDialog = onOpenUrlDialog,
-                onOpenSubscription = onOpenSubscription
+                onOpenSubscription = onOpenSubscription,
+                pipOverlayContent = pipOverlayContent?.let { content ->
+                    { content(effectiveSafeTopPx, effectiveSafeBottomPx) }
+                }
             )
         } else {
             ActiveVideoViewport(
@@ -151,11 +173,15 @@ fun TopVideoStage(
                 onFramingGesture = onFramingGesture
             )
 
+            // Draggable PiP Camera sits strictly ABOVE the video canvas and BELOW all UI controls
+            pipOverlayContent?.invoke(effectiveSafeTopPx, effectiveSafeBottomPx)
+
             // Top Scrim + Video Header Bar
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .align(Alignment.TopCenter)
+                    .onSizeChanged { topHeaderHeightPx = it.height }
                     .background(
                         Brush.verticalGradient(
                             colors = listOf(Color(0xD9080A10), Color.Transparent)
@@ -314,6 +340,9 @@ fun TopVideoStage(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .padding(bottom = bottomOverlayPadding)
+                    .onSizeChanged {
+                        if (uiState.isFramingMode) bottomDeckHeightPx = it.height
+                    }
             ) {
                 FramingControlsOverlay(
                     uiState = uiState,
@@ -331,6 +360,9 @@ fun TopVideoStage(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .padding(bottom = bottomOverlayPadding)
+                    .onSizeChanged {
+                        if (!uiState.isFramingMode && !isInstagramEmbed) bottomDeckHeightPx = it.height
+                    }
             ) {
                 DjTurntableDeck(
                     uiState = uiState,
@@ -757,7 +789,8 @@ private fun EmptyVideoStage(
     bottomOverlayPadding: Dp,
     onPickVideo: () -> Unit,
     onOpenUrlDialog: () -> Unit,
-    onOpenSubscription: () -> Unit
+    onOpenSubscription: () -> Unit,
+    pipOverlayContent: (@Composable () -> Unit)? = null
 ) {
     Box(modifier = Modifier.fillMaxSize()) {
         Image(
@@ -779,6 +812,9 @@ private fun EmptyVideoStage(
                     )
                 )
         )
+
+        // Draggable PiP Camera sits below the interactive empty-stage buttons & badge
+        pipOverlayContent?.invoke()
 
         // Top-right Trial / Pro Plan shortcut chip
         SubscriptionStatusChip(

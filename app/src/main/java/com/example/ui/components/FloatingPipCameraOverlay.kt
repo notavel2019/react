@@ -10,6 +10,7 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -48,16 +49,23 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -73,7 +81,6 @@ import com.example.model.StudioUiState
 import com.example.ui.theme.CoralCrimson
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.StudioOutlineSubtle
-import com.example.ui.theme.StudioSurfaceElevated
 import com.example.ui.theme.StudioVoid
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
@@ -82,16 +89,35 @@ import kotlin.math.roundToInt
  * Draggable & pinch-resizable floating camera overlay rendered on top of the full-screen 9:16 video
  * in [ReactLayoutMode.PIP_SQUARE], [ReactLayoutMode.PIP_CIRCLE], and [ReactLayoutMode.PIP_CUTOUT].
  *
- * Uses exact normalized (centerXFraction, centerYFraction, widthFraction) coordinates so the
- * exported 720x1280 MP4 matches the user's live placement 1:1.
+ * Strictly clamped within the clear safe area between the Top Header Bar ([safeTopPx]) and the
+ * Bottom Controls / DJ Deck ([safeBottomPx]) so dragging the camera NEVER overlaps app controls,
+ * while preserving exact normalized coordinates for 1:1 720x1280 MP4 export.
  */
 @Composable
 fun FloatingPipCameraOverlay(
     uiState: StudioUiState,
     cameraController: CameraStudioController,
     hasCameraPermission: Boolean,
+    safeTopPx: Float,
+    safeBottomPx: Float,
     onRequestPermissions: () -> Unit,
-    onTransformPip: (deltaXFraction: Float, deltaYFraction: Float, zoomFactor: Float) -> Unit,
+    onTransformPip: (
+        deltaXFraction: Float,
+        deltaYFraction: Float,
+        zoomFactor: Float,
+        minCenterX: Float,
+        maxCenterX: Float,
+        minCenterY: Float,
+        maxCenterY: Float,
+        maxWidthFraction: Float
+    ) -> Unit,
+    onClampPipToSafeBounds: (
+        minCenterX: Float,
+        maxCenterX: Float,
+        minCenterY: Float,
+        maxCenterY: Float,
+        maxWidthFraction: Float
+    ) -> Unit,
     onToggleCameraLens: () -> Unit,
     onToggleMirror: () -> Unit,
     onResetPip: () -> Unit,
@@ -101,6 +127,8 @@ fun FloatingPipCameraOverlay(
     val pipState = uiState.pipOverlay
     val isCutout = layoutMode == ReactLayoutMode.PIP_CUTOUT
     var showQuickActions by remember { mutableStateOf(false) }
+    var lastDragStampMs by remember { mutableLongStateOf(0L) }
+    var showSafeZoneGuide by remember { mutableStateOf(false) }
 
     LaunchedEffect(showQuickActions, uiState.isRecording) {
         if (uiState.isRecording) {
@@ -108,6 +136,14 @@ fun FloatingPipCameraOverlay(
         } else if (showQuickActions) {
             delay(4_000L)
             showQuickActions = false
+        }
+    }
+
+    LaunchedEffect(lastDragStampMs) {
+        if (lastDragStampMs > 0L) {
+            showSafeZoneGuide = true
+            delay(650L)
+            showSafeZoneGuide = false
         }
     }
 
@@ -153,212 +189,346 @@ fun FloatingPipCameraOverlay(
         val containerW = constraints.maxWidth.toFloat().coerceAtLeast(1f)
         val containerH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
         val density = LocalDensity.current
+        val edgeMarginPx = with(density) { 10.dp.toPx() }
+        val minPipDimPx = with(density) { 76.dp.toPx() }
+        val quickBarHeightPx = with(density) { 46.dp.toPx() }
 
-        val pipWidthPx = (containerW * pipState.widthFraction).coerceIn(containerW * 0.22f, containerW * 0.72f)
-        val pipHeightPx = (pipWidthPx * pipState.heightToWidthRatio(layoutMode)).coerceAtMost(containerH * 0.72f)
-        val leftPx = (pipState.centerXFraction * containerW - pipWidthPx / 2f).roundToInt()
-        val topPx = (pipState.centerYFraction * containerH - pipHeightPx / 2f).roundToInt()
+        val safeTopEdge = (safeTopPx + edgeMarginPx).coerceIn(edgeMarginPx, containerH * 0.45f)
+        val safeBottomEdge = (containerH - safeBottomPx - edgeMarginPx)
+            .coerceAtLeast(safeTopEdge + minPipDimPx)
+        val safeHeightPx = (safeBottomEdge - safeTopEdge).coerceAtLeast(minPipDimPx)
+        val aspectRatio = pipState.heightToWidthRatio(layoutMode)
+
+        // Cap PiP dimensions so it always fits comfortably inside the unobstructed safe zone
+        val maxWidthByHeight = (safeHeightPx * 0.86f) / aspectRatio
+        val maxAllowedWidthPx = minOf(containerW * 0.68f, maxWidthByHeight)
+            .coerceAtLeast(containerW * 0.22f)
+        val maxWidthFraction = (maxAllowedWidthPx / containerW).coerceIn(0.22f, 0.68f)
+
+        val pipWidthPx = (containerW * pipState.widthFraction)
+            .coerceIn(containerW * 0.22f, maxAllowedWidthPx)
+        val pipHeightPx = (pipWidthPx * aspectRatio).coerceAtMost(safeHeightPx)
+
+        val minLeftPx = edgeMarginPx
+        val maxLeftPx = (containerW - pipWidthPx - edgeMarginPx).coerceAtLeast(minLeftPx)
+        val minTopPx = safeTopEdge
+        val maxTopPx = (safeBottomEdge - pipHeightPx).coerceAtLeast(minTopPx)
+
+        val clampedLeftPx = (pipState.centerXFraction * containerW - pipWidthPx / 2f)
+            .coerceIn(minLeftPx, maxLeftPx)
+        val clampedTopPx = (pipState.centerYFraction * containerH - pipHeightPx / 2f)
+            .coerceIn(minTopPx, maxTopPx)
+
+        val minCenterX = ((minLeftPx + pipWidthPx / 2f) / containerW).coerceIn(0.05f, 0.95f)
+        val maxCenterX = ((maxLeftPx + pipWidthPx / 2f) / containerW).coerceIn(minCenterX, 0.95f)
+        val minCenterY = ((minTopPx + pipHeightPx / 2f) / containerH).coerceIn(0.05f, 0.95f)
+        val maxCenterY = ((maxTopPx + pipHeightPx / 2f) / containerH).coerceIn(minCenterY, 0.95f)
+
+        val latestOnTransform by rememberUpdatedState(onTransformPip)
+        val latestMinX by rememberUpdatedState(minCenterX)
+        val latestMaxX by rememberUpdatedState(maxCenterX)
+        val latestMinY by rememberUpdatedState(minCenterY)
+        val latestMaxY by rememberUpdatedState(maxCenterY)
+        val latestMaxW by rememberUpdatedState(maxWidthFraction)
+
+        // Keep ViewModel's normalized coordinates synced whenever top/bottom chrome heights change
+        LaunchedEffect(minCenterX, maxCenterX, minCenterY, maxCenterY, maxWidthFraction) {
+            onClampPipToSafeBounds(minCenterX, maxCenterX, minCenterY, maxCenterY, maxWidthFraction)
+        }
+
+        // Subtle dashed safe-zone guide while user is actively dragging/pinching the camera
+        AnimatedVisibility(
+            visible = showSafeZoneGuide && !uiState.isRecording,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val stroke = Stroke(
+                    width = 1.4.dp.toPx(),
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(14f, 10f), 0f)
+                )
+                drawRoundRect(
+                    color = ElectricCyan.copy(alpha = 0.42f),
+                    topLeft = Offset(minLeftPx, safeTopEdge),
+                    size = Size(
+                        width = (containerW - edgeMarginPx * 2f).coerceAtLeast(1f),
+                        height = (safeBottomEdge - safeTopEdge).coerceAtLeast(1f)
+                    ),
+                    cornerRadius = CornerRadius(18.dp.toPx(), 18.dp.toPx()),
+                    style = stroke
+                )
+            }
+        }
 
         val pipWidthDp = with(density) { pipWidthPx.toDp() }
         val pipHeightDp = with(density) { pipHeightPx.toDp() }
 
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+        // Smart placement for mini quick-action pill so it NEVER crosses outside the safe zone
+        val spaceBelowPx = safeBottomEdge - (clampedTopPx + pipHeightPx)
+        val spaceAbovePx = clampedTopPx - safeTopEdge
+        val quickBarPlacement = when {
+            spaceBelowPx >= quickBarHeightPx -> QuickBarPlacement.BELOW
+            spaceAbovePx >= quickBarHeightPx -> QuickBarPlacement.ABOVE
+            else -> QuickBarPlacement.INSIDE_BOTTOM
+        }
+
+        val pipLeftInt = clampedLeftPx.roundToInt()
+        val pipTopInt = clampedTopPx.roundToInt()
+
+        // Floating Draggable PiP Box
+        Box(
             modifier = Modifier
-                .offset { IntOffset(leftPx, topPx) }
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(pipWidthDp, pipHeightDp)
-                    .then(
-                        if (!isCutout) {
-                            Modifier
-                                .shadow(14.dp, pipShape, ambientColor = Color.Black, spotColor = Color.Black)
-                                .clip(pipShape)
-                                .background(StudioVoid)
-                                .border(borderWidth, borderBrush, pipShape)
-                        } else {
-                            Modifier
-                                .clip(RoundedCornerShape(18.dp))
-                                .then(
-                                    if (showQuickActions || uiState.isReactingNow) {
-                                        Modifier.border(
-                                            width = if (uiState.isReactingNow) 2.dp else 1.dp,
-                                            brush = if (uiState.isReactingNow) {
-                                                borderBrush
-                                            } else {
-                                                Brush.linearGradient(
-                                                    listOf(
-                                                        ElectricCyan.copy(alpha = 0.55f),
-                                                        ElectricCyan.copy(alpha = 0.25f)
-                                                    )
+                .offset { IntOffset(pipLeftInt, pipTopInt) }
+                .size(pipWidthDp, pipHeightDp)
+                .then(
+                    if (!isCutout) {
+                        Modifier
+                            .shadow(14.dp, pipShape, ambientColor = Color.Black, spotColor = Color.Black)
+                            .clip(pipShape)
+                            .background(StudioVoid)
+                            .border(borderWidth, borderBrush, pipShape)
+                    } else {
+                        Modifier
+                            .clip(RoundedCornerShape(18.dp))
+                            .then(
+                                if (showQuickActions || uiState.isReactingNow) {
+                                    Modifier.border(
+                                        width = if (uiState.isReactingNow) 2.dp else 1.dp,
+                                        brush = if (uiState.isReactingNow) {
+                                            borderBrush
+                                        } else {
+                                            Brush.linearGradient(
+                                                listOf(
+                                                    ElectricCyan.copy(alpha = 0.55f),
+                                                    ElectricCyan.copy(alpha = 0.25f)
                                                 )
-                                            },
-                                            shape = RoundedCornerShape(18.dp)
-                                        )
-                                    } else {
-                                        Modifier
-                                    }
-                                )
-                        }
-                    )
-                    .pointerInput(containerW, containerH) {
-                        detectTransformGestures { _, pan, zoom, _ ->
-                            onTransformPip(
-                                pan.x / containerW,
-                                pan.y / containerH,
-                                zoom
-                            )
-                        }
-                    }
-                    .pointerInput(Unit) {
-                        detectTapGestures(
-                            onTap = {
-                                if (!hasCameraPermission) {
-                                    onRequestPermissions()
+                                            )
+                                        },
+                                        shape = RoundedCornerShape(18.dp)
+                                    )
                                 } else {
-                                    showQuickActions = !showQuickActions
+                                    Modifier
                                 }
-                            }
-                        )
-                    }
-                    .testTag("floating_pip_camera_overlay"),
-                contentAlignment = Alignment.Center
-            ) {
-                if (!hasCameraPermission) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(Color(0xD910141E))
-                            .padding(10.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Videocam,
-                            contentDescription = stringResource(R.string.studio_grant_permissions),
-                            tint = CoralCrimson,
-                            modifier = Modifier.size(28.dp)
-                        )
-                        Text(
-                            text = "Permitir câmera",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                    }
-                } else {
-                    val hasLiveCutout = isCutout && cameraController.cutoutBitmap != null
-
-                    // Keep shared PreviewView attached so CameraX stays live; hide behind cutout bitmap
-                    AndroidView(
-                        factory = { cameraController.obtainDetachedPreviewView() },
-                        update = { },
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .alpha(if (hasLiveCutout) 0f else 1f)
-                            .graphicsLayer {
-                                scaleX = if (uiState.isFrontCamera && !uiState.isCameraMirrored) -1f else 1f
-                            }
-                    )
-
-                    if (isCutout) {
-                        val bmp = cameraController.cutoutBitmap
-                        if (bmp != null) {
-                            Image(
-                                bitmap = bmp,
-                                contentDescription = stringResource(R.string.layout_pip_cutout),
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize()
                             )
-                        } else {
-                            // Brief warm-up indicator while ML Kit initializes on first frame
-                            Surface(
-                                color = Color(0xCC0A0D14),
-                                shape = RoundedCornerShape(50),
-                                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 10.dp)
+                    }
+                )
+                .pointerInput(containerW, containerH) {
+                    detectTransformGestures { _, pan, zoom, _ ->
+                        lastDragStampMs = System.currentTimeMillis()
+                        latestOnTransform(
+                            pan.x / containerW,
+                            pan.y / containerH,
+                            zoom,
+                            latestMinX,
+                            latestMaxX,
+                            latestMinY,
+                            latestMaxY,
+                            latestMaxW
+                        )
+                    }
+                }
+                .pointerInput(hasCameraPermission) {
+                    detectTapGestures(
+                        onTap = {
+                            if (!hasCameraPermission) {
+                                onRequestPermissions()
+                            } else {
+                                showQuickActions = !showQuickActions
+                            }
+                        }
+                    )
+                }
+                .testTag("floating_pip_camera_overlay"),
+            contentAlignment = Alignment.Center
+        ) {
+            if (!hasCameraPermission) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color(0xD910141E))
+                        .padding(10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Videocam,
+                        contentDescription = stringResource(R.string.studio_grant_permissions),
+                        tint = CoralCrimson,
+                        modifier = Modifier.size(28.dp)
+                    )
+                    Text(
+                        text = "Permitir câmera",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+            } else {
+                val hasLiveCutout = isCutout && cameraController.cutoutBitmap != null
+
+                // Keep shared PreviewView attached so CameraX stays live; hide behind cutout bitmap
+                AndroidView(
+                    factory = { cameraController.obtainDetachedPreviewView() },
+                    update = { },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .alpha(if (hasLiveCutout) 0f else 1f)
+                        .graphicsLayer {
+                            scaleX = if (uiState.isFrontCamera && !uiState.isCameraMirrored) -1f else 1f
+                        }
+                )
+
+                if (isCutout) {
+                    val bmp = cameraController.cutoutBitmap
+                    if (bmp != null) {
+                        Image(
+                            bitmap = bmp,
+                            contentDescription = stringResource(R.string.layout_pip_cutout),
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        // Brief warm-up indicator while ML Kit initializes on first frame
+                        Surface(
+                            color = Color(0xCC0A0D14),
+                            shape = RoundedCornerShape(50),
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = 10.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    CircularProgressIndicator(
-                                        color = ElectricCyan,
-                                        strokeWidth = 2.dp,
-                                        modifier = Modifier.size(12.dp)
-                                    )
-                                    Text(
-                                        text = stringResource(R.string.pip_cutout_warming),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = ElectricCyan
-                                    )
-                                }
+                                CircularProgressIndicator(
+                                    color = ElectricCyan,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(12.dp)
+                                )
+                                Text(
+                                    text = stringResource(R.string.pip_cutout_warming),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = ElectricCyan
+                                )
                             }
                         }
                     }
                 }
             }
 
-            // Tap-to-reveal mini floating camera tools (Flip, Mirror, Reset Position)
+            if (quickBarPlacement == QuickBarPlacement.INSIDE_BOTTOM) {
+                AnimatedVisibility(
+                    visible = showQuickActions && hasCameraPermission && !uiState.isRecording,
+                    enter = fadeIn(),
+                    exit = fadeOut(),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 6.dp)
+                ) {
+                    PipQuickActionsRow(
+                        isCameraMirrored = uiState.isCameraMirrored,
+                        onToggleCameraLens = onToggleCameraLens,
+                        onToggleMirror = onToggleMirror,
+                        onResetPip = onResetPip
+                    )
+                }
+            }
+        }
+
+        // External quick-actions pill (only when cleanly inside the unobstructed safe zone)
+        if (quickBarPlacement != QuickBarPlacement.INSIDE_BOTTOM) {
+            val pillWidthApproxPx = with(density) { 126.dp.toPx() }
+            val pillX = (clampedLeftPx + (pipWidthPx - pillWidthApproxPx) / 2f)
+                .coerceIn(edgeMarginPx, (containerW - pillWidthApproxPx - edgeMarginPx).coerceAtLeast(edgeMarginPx))
+                .roundToInt()
+            val gapPx = with(density) { 6.dp.toPx() }
+            val pillY = if (quickBarPlacement == QuickBarPlacement.BELOW) {
+                (clampedTopPx + pipHeightPx + gapPx).roundToInt()
+            } else {
+                (clampedTopPx - quickBarHeightPx - gapPx).coerceAtLeast(safeTopEdge).roundToInt()
+            }
+
             AnimatedVisibility(
                 visible = showQuickActions && hasCameraPermission && !uiState.isRecording,
                 enter = fadeIn(),
-                exit = fadeOut()
+                exit = fadeOut(),
+                modifier = Modifier.offset { IntOffset(pillX, pillY) }
             ) {
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(50))
-                        .background(Color(0xE010141E))
-                        .border(1.dp, StudioOutlineSubtle, RoundedCornerShape(50))
-                        .padding(horizontal = 4.dp, vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
-                    IconButton(
-                        onClick = onToggleCameraLens,
-                        modifier = Modifier
-                            .size(36.dp)
-                            .minimumInteractiveComponentSize()
-                            .testTag("pip_flip_camera_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Cameraswitch,
-                            contentDescription = stringResource(R.string.cd_flip_camera),
-                            tint = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.size(17.dp)
-                        )
-                    }
-                    IconButton(
-                        onClick = onToggleMirror,
-                        modifier = Modifier
-                            .size(36.dp)
-                            .minimumInteractiveComponentSize()
-                            .testTag("pip_mirror_camera_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Flip,
-                            contentDescription = stringResource(R.string.cd_mirror_camera),
-                            tint = if (uiState.isCameraMirrored) ElectricCyan else MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.size(17.dp)
-                        )
-                    }
-                    IconButton(
-                        onClick = onResetPip,
-                        modifier = Modifier
-                            .size(36.dp)
-                            .minimumInteractiveComponentSize()
-                            .testTag("pip_reset_position_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.CenterFocusStrong,
-                            contentDescription = stringResource(R.string.cd_reset_pip),
-                            tint = ElectricCyan,
-                            modifier = Modifier.size(17.dp)
-                        )
-                    }
-                }
+                PipQuickActionsRow(
+                    isCameraMirrored = uiState.isCameraMirrored,
+                    onToggleCameraLens = onToggleCameraLens,
+                    onToggleMirror = onToggleMirror,
+                    onResetPip = onResetPip
+                )
             }
+        }
+    }
+}
+
+private enum class QuickBarPlacement {
+    BELOW,
+    ABOVE,
+    INSIDE_BOTTOM
+}
+
+@Composable
+private fun PipQuickActionsRow(
+    isCameraMirrored: Boolean,
+    onToggleCameraLens: () -> Unit,
+    onToggleMirror: () -> Unit,
+    onResetPip: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .background(Color(0xE610141E))
+            .border(1.dp, StudioOutlineSubtle, RoundedCornerShape(50))
+            .padding(horizontal = 4.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        IconButton(
+            onClick = onToggleCameraLens,
+            modifier = Modifier
+                .size(36.dp)
+                .minimumInteractiveComponentSize()
+                .testTag("pip_flip_camera_button")
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Cameraswitch,
+                contentDescription = stringResource(R.string.cd_flip_camera),
+                tint = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.size(17.dp)
+            )
+        }
+        IconButton(
+            onClick = onToggleMirror,
+            modifier = Modifier
+                .size(36.dp)
+                .minimumInteractiveComponentSize()
+                .testTag("pip_mirror_camera_button")
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Flip,
+                contentDescription = stringResource(R.string.cd_mirror_camera),
+                tint = if (isCameraMirrored) ElectricCyan else MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.size(17.dp)
+            )
+        }
+        IconButton(
+            onClick = onResetPip,
+            modifier = Modifier
+                .size(36.dp)
+                .minimumInteractiveComponentSize()
+                .testTag("pip_reset_position_button")
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.CenterFocusStrong,
+                contentDescription = stringResource(R.string.cd_reset_pip),
+                tint = ElectricCyan,
+                modifier = Modifier.size(17.dp)
+            )
         }
     }
 }

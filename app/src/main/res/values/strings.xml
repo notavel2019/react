@@ -15,6 +15,8 @@
     <string name="studio_audio_panel">Áudio</string>
     <string name="studio_takes_panel">Takes</string>
     <string name="studio_react_now">Reagir</string>
+    <string name="studio_dock_play">Play</string>
+    <string name="studio_dock_pause">Pausar</string>
     <string name="studio_reacting_badge">REAGINDO</string>
     <string name="studio_speaking_detected">Voz detectada</string>
     <string name="studio_recording_badge">GRAVANDO</string>

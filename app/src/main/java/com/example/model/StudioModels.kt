@@ -38,7 +38,7 @@ enum class ReactLayoutMode(val label: String, val exportLabel: String) {
 
 data class PipCameraOverlayState(
     val centerXFraction: Float = 0.74f,
-    val centerYFraction: Float = 0.56f,
+    val centerYFraction: Float = 0.36f,
     val widthFraction: Float = 0.36f
 ) {
     fun heightToWidthRatio(mode: ReactLayoutMode): Float = when (mode) {

@@ -47,6 +47,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -55,7 +56,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -213,6 +216,14 @@ fun ReactStudioScreen(
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
+                    hasCameraPermission = ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.CAMERA
+                    ) == PackageManager.PERMISSION_GRANTED
+                    hasAudioPermission = ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.RECORD_AUDIO
+                    ) == PackageManager.PERMISSION_GRANTED
                     viewModel.refreshSubscriptionState()
                     if (hasAudioPermission && !uiState.subscription.isLocked) {
                         viewModel.startAudioMonitoring()
@@ -380,6 +391,9 @@ fun ReactStudioScreen(
             )
         },
         onRecordingFinalized = { uri, err ->
+            if (uri != null && exoPlayer.isPlaying) {
+                exoPlayer.pause()
+            }
             viewModel.onRecordingFinalized(
                 savedUri = uri,
                 errorMessage = err,
@@ -387,6 +401,15 @@ fun ReactStudioScreen(
             )
         }
     )
+
+    fun handleDockPlayPause() {
+        when {
+            uiState.sourceVideoUri == null -> launchVideoPicker()
+            uiState.sourceVideoType == VideoSourceType.INSTAGRAM_EMBED ->
+                viewModel.showStatusToast("Use os controles do Reel acima para reproduzir ou pausar.")
+            else -> viewModel.togglePlayPause()
+        }
+    }
 
     BackHandler(enabled = uiState.isFramingMode || uiState.activeSheet != ActiveSheet.NONE) {
         if (uiState.activeSheet != ActiveSheet.NONE) {
@@ -462,6 +485,7 @@ fun ReactStudioScreen(
                         onToggleCameraLens = viewModel::toggleCameraLens,
                         onToggleMirror = viewModel::toggleCameraMirror,
                         onToggleManualReact = viewModel::toggleManualReaction,
+                        onTogglePlayPause = ::handleDockPlayPause,
                         onOpenAudioPanel = {
                             if (!isWideScreen) {
                                 viewModel.openSheet(ActiveSheet.AUDIO_CONSOLE)
@@ -473,12 +497,20 @@ fun ReactStudioScreen(
                 }
             } else {
                 // Full-Screen 9:16 Background Video + Draggable PiP (Square / Circle / AI Cutout)
+                val density = LocalDensity.current
+                var bottomChromeHeightPx by remember { mutableIntStateOf(0) }
+                val measuredBottomPadding = if (bottomChromeHeightPx > 0) {
+                    with(density) { bottomChromeHeightPx.toDp() }
+                } else {
+                    192.dp
+                }
+
                 Box(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
                 ) {
-                    // Layer 1: Full-screen 9:16 video background
+                    // Layer 1 + 2: Full-screen 9:16 video + PiP Camera strictly underneath Top Header & DJ Deck
                     TopVideoStage(
                         uiState = uiState,
                         exoPlayer = exoPlayer,
@@ -502,20 +534,23 @@ fun ReactStudioScreen(
                         onSelectAspectPreset = viewModel::setAspectPreset,
                         onToggleGrid = viewModel::toggleRuleOfThirds,
                         onResetFraming = viewModel::resetFraming,
-                        bottomOverlayPadding = 176.dp,
-                        modifier = Modifier.fillMaxSize()
-                    )
-
-                    // Layer 2: Draggable & Pinch-Resizable PiP Camera (Square / Circle / Cutout)
-                    FloatingPipCameraOverlay(
-                        uiState = uiState,
-                        cameraController = cameraController,
-                        hasCameraPermission = hasCameraPermission,
-                        onRequestPermissions = ::requestStudioPermissions,
-                        onTransformPip = viewModel::updatePipOverlayTransform,
-                        onToggleCameraLens = viewModel::toggleCameraLens,
-                        onToggleMirror = viewModel::toggleCameraMirror,
-                        onResetPip = viewModel::resetPipOverlay,
+                        bottomOverlayPadding = measuredBottomPadding,
+                        pipOverlayContent = { safeTopPx, safeBottomPx ->
+                            FloatingPipCameraOverlay(
+                                uiState = uiState,
+                                cameraController = cameraController,
+                                hasCameraPermission = hasCameraPermission,
+                                safeTopPx = safeTopPx,
+                                safeBottomPx = safeBottomPx,
+                                onRequestPermissions = ::requestStudioPermissions,
+                                onTransformPip = viewModel::updatePipOverlayTransform,
+                                onClampPipToSafeBounds = viewModel::clampPipOverlayToBounds,
+                                onToggleCameraLens = viewModel::toggleCameraLens,
+                                onToggleMirror = viewModel::toggleCameraMirror,
+                                onResetPip = viewModel::resetPipOverlay,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        },
                         modifier = Modifier.fillMaxSize()
                     )
 
@@ -524,6 +559,7 @@ fun ReactStudioScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .align(Alignment.BottomCenter)
+                            .onSizeChanged { bottomChromeHeightPx = it.height }
                             .background(
                                 Brush.verticalGradient(
                                     colors = listOf(Color.Transparent, Color(0xB8080A10), Color(0xF5080A10))
@@ -655,6 +691,7 @@ fun ReactStudioScreen(
                             },
                             onToggleManualReact = viewModel::toggleManualReaction,
                             onRecordClick = cameraController.onToggleRecording,
+                            onTogglePlayPause = ::handleDockPlayPause,
                             onOpenTakesPanel = { viewModel.openSheet(ActiveSheet.TAKES_HISTORY) }
                         )
                     }

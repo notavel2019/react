@@ -64,6 +64,7 @@ fun BottomCameraStage(
     onToggleCameraLens: () -> Unit,
     onToggleMirror: () -> Unit,
     onToggleManualReact: () -> Unit,
+    onTogglePlayPause: () -> Unit,
     onOpenAudioPanel: () -> Unit,
     onOpenTakesPanel: () -> Unit,
     modifier: Modifier = Modifier
@@ -263,6 +264,7 @@ fun BottomCameraStage(
             onOpenAudioPanel = onOpenAudioPanel,
             onToggleManualReact = onToggleManualReact,
             onRecordClick = cameraController.onToggleRecording,
+            onTogglePlayPause = onTogglePlayPause,
             onOpenTakesPanel = onOpenTakesPanel,
             modifier = Modifier.align(Alignment.BottomCenter)
         )
