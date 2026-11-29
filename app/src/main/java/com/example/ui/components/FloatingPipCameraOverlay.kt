@@ -15,8 +15,11 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroidSize
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -49,7 +52,6 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -59,15 +61,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -83,23 +83,25 @@ import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.StudioOutlineSubtle
 import com.example.ui.theme.StudioVoid
 import kotlinx.coroutines.delay
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
- * Draggable & pinch-resizable floating camera overlay rendered on top of the full-screen 9:16 video
+ * Full-canvas draggable & pinch-resizable floating camera overlay rendered over the 9:16 video
  * in [ReactLayoutMode.PIP_SQUARE], [ReactLayoutMode.PIP_CIRCLE], and [ReactLayoutMode.PIP_CUTOUT].
  *
- * Strictly clamped within the clear safe area between the Top Header Bar ([safeTopPx]) and the
- * Bottom Controls / DJ Deck ([safeBottomPx]) so dragging the camera NEVER overlaps app controls,
- * while preserving exact normalized coordinates for 1:1 720x1280 MP4 export.
+ * Allows placement anywhere on the entire 9:16 canvas (top, middle, or bottom corners).
+ * While moving or resizing, notifies [onDraggingChanged](true) so all surrounding studio controls
+ * smoothly fade out, showing an unobstructed canvas with alignment crosshairs; when released,
+ * [onDraggingChanged](false) restores all controls immediately.
  */
 @Composable
 fun FloatingPipCameraOverlay(
     uiState: StudioUiState,
     cameraController: CameraStudioController,
     hasCameraPermission: Boolean,
-    safeTopPx: Float,
-    safeBottomPx: Float,
+    isDraggingPip: Boolean,
+    onDraggingChanged: (Boolean) -> Unit,
     onRequestPermissions: () -> Unit,
     onTransformPip: (
         deltaXFraction: Float,
@@ -127,23 +129,13 @@ fun FloatingPipCameraOverlay(
     val pipState = uiState.pipOverlay
     val isCutout = layoutMode == ReactLayoutMode.PIP_CUTOUT
     var showQuickActions by remember { mutableStateOf(false) }
-    var lastDragStampMs by remember { mutableLongStateOf(0L) }
-    var showSafeZoneGuide by remember { mutableStateOf(false) }
 
-    LaunchedEffect(showQuickActions, uiState.isRecording) {
-        if (uiState.isRecording) {
+    LaunchedEffect(showQuickActions, uiState.isRecording, isDraggingPip) {
+        if (uiState.isRecording || isDraggingPip) {
             showQuickActions = false
         } else if (showQuickActions) {
             delay(4_000L)
             showQuickActions = false
-        }
-    }
-
-    LaunchedEffect(lastDragStampMs) {
-        if (lastDragStampMs > 0L) {
-            showSafeZoneGuide = true
-            delay(650L)
-            showSafeZoneGuide = false
         }
     }
 
@@ -159,7 +151,11 @@ fun FloatingPipCameraOverlay(
     )
 
     val borderWidth by animateDpAsState(
-        targetValue = if (uiState.isReactingNow) 3.5.dp else 2.dp,
+        targetValue = when {
+            isDraggingPip -> 3.dp
+            uiState.isReactingNow -> 3.5.dp
+            else -> 2.dp
+        },
         animationSpec = spring(),
         label = "pip_border_width"
     )
@@ -170,6 +166,10 @@ fun FloatingPipCameraOverlay(
                 CoralCrimson.copy(alpha = pulseAlpha),
                 ElectricCyan.copy(alpha = pulseAlpha)
             )
+        )
+    } else if (isDraggingPip) {
+        Brush.linearGradient(
+            colors = listOf(ElectricCyan, Color.White, ElectricCyan)
         )
     } else {
         Brush.linearGradient(
@@ -189,74 +189,73 @@ fun FloatingPipCameraOverlay(
         val containerW = constraints.maxWidth.toFloat().coerceAtLeast(1f)
         val containerH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
         val density = LocalDensity.current
-        val edgeMarginPx = with(density) { 10.dp.toPx() }
-        val minPipDimPx = with(density) { 76.dp.toPx() }
+        val edgeMarginPx = with(density) { 8.dp.toPx() }
         val quickBarHeightPx = with(density) { 46.dp.toPx() }
 
-        val safeTopEdge = (safeTopPx + edgeMarginPx).coerceIn(edgeMarginPx, containerH * 0.45f)
-        val safeBottomEdge = (containerH - safeBottomPx - edgeMarginPx)
-            .coerceAtLeast(safeTopEdge + minPipDimPx)
-        val safeHeightPx = (safeBottomEdge - safeTopEdge).coerceAtLeast(minPipDimPx)
         val aspectRatio = pipState.heightToWidthRatio(layoutMode)
-
-        // Cap PiP dimensions so it always fits comfortably inside the unobstructed safe zone
-        val maxWidthByHeight = (safeHeightPx * 0.86f) / aspectRatio
-        val maxAllowedWidthPx = minOf(containerW * 0.68f, maxWidthByHeight)
-            .coerceAtLeast(containerW * 0.22f)
-        val maxWidthFraction = (maxAllowedWidthPx / containerW).coerceIn(0.22f, 0.68f)
+        val maxAllowedWidthPx = minOf(containerW * 0.72f, (containerH * 0.72f) / aspectRatio)
+            .coerceAtLeast(containerW * 0.20f)
+        val maxWidthFraction = (maxAllowedWidthPx / containerW).coerceIn(0.20f, 0.72f)
 
         val pipWidthPx = (containerW * pipState.widthFraction)
-            .coerceIn(containerW * 0.22f, maxAllowedWidthPx)
-        val pipHeightPx = (pipWidthPx * aspectRatio).coerceAtMost(safeHeightPx)
+            .coerceIn(containerW * 0.20f, maxAllowedWidthPx)
+        val pipHeightPx = (pipWidthPx * aspectRatio).coerceAtMost(containerH * 0.75f)
 
         val minLeftPx = edgeMarginPx
         val maxLeftPx = (containerW - pipWidthPx - edgeMarginPx).coerceAtLeast(minLeftPx)
-        val minTopPx = safeTopEdge
-        val maxTopPx = (safeBottomEdge - pipHeightPx).coerceAtLeast(minTopPx)
+        val minTopPx = edgeMarginPx
+        val maxTopPx = (containerH - pipHeightPx - edgeMarginPx).coerceAtLeast(minTopPx)
 
         val clampedLeftPx = (pipState.centerXFraction * containerW - pipWidthPx / 2f)
             .coerceIn(minLeftPx, maxLeftPx)
         val clampedTopPx = (pipState.centerYFraction * containerH - pipHeightPx / 2f)
             .coerceIn(minTopPx, maxTopPx)
 
-        val minCenterX = ((minLeftPx + pipWidthPx / 2f) / containerW).coerceIn(0.05f, 0.95f)
-        val maxCenterX = ((maxLeftPx + pipWidthPx / 2f) / containerW).coerceIn(minCenterX, 0.95f)
-        val minCenterY = ((minTopPx + pipHeightPx / 2f) / containerH).coerceIn(0.05f, 0.95f)
-        val maxCenterY = ((maxTopPx + pipHeightPx / 2f) / containerH).coerceIn(minCenterY, 0.95f)
+        val minCenterX = ((minLeftPx + pipWidthPx / 2f) / containerW).coerceIn(0.04f, 0.96f)
+        val maxCenterX = ((maxLeftPx + pipWidthPx / 2f) / containerW).coerceIn(minCenterX, 0.96f)
+        val minCenterY = ((minTopPx + pipHeightPx / 2f) / containerH).coerceIn(0.04f, 0.96f)
+        val maxCenterY = ((maxTopPx + pipHeightPx / 2f) / containerH).coerceIn(minCenterY, 0.96f)
 
         val latestOnTransform by rememberUpdatedState(onTransformPip)
+        val latestOnDragChanged by rememberUpdatedState(onDraggingChanged)
+        val latestHasCamera by rememberUpdatedState(hasCameraPermission)
+        val latestRequestPerms by rememberUpdatedState(onRequestPermissions)
         val latestMinX by rememberUpdatedState(minCenterX)
         val latestMaxX by rememberUpdatedState(maxCenterX)
         val latestMinY by rememberUpdatedState(minCenterY)
         val latestMaxY by rememberUpdatedState(maxCenterY)
         val latestMaxW by rememberUpdatedState(maxWidthFraction)
 
-        // Keep ViewModel's normalized coordinates synced whenever top/bottom chrome heights change
         LaunchedEffect(minCenterX, maxCenterX, minCenterY, maxCenterY, maxWidthFraction) {
             onClampPipToSafeBounds(minCenterX, maxCenterX, minCenterY, maxCenterY, maxWidthFraction)
         }
 
-        // Subtle dashed safe-zone guide while user is actively dragging/pinching the camera
+        // Clean full-canvas alignment guides while dragging/resizing the camera
         AnimatedVisibility(
-            visible = showSafeZoneGuide && !uiState.isRecording,
-            enter = fadeIn(),
-            exit = fadeOut(),
+            visible = isDraggingPip,
+            enter = fadeIn(tween(120)),
+            exit = fadeOut(tween(140)),
             modifier = Modifier.fillMaxSize()
         ) {
+            val nearCenterX = abs(pipState.centerXFraction - 0.5f) < 0.035f
+            val nearCenterY = abs(pipState.centerYFraction - 0.5f) < 0.035f
             Canvas(modifier = Modifier.fillMaxSize()) {
-                val stroke = Stroke(
-                    width = 1.4.dp.toPx(),
-                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(14f, 10f), 0f)
+                val dash = PathEffect.dashPathEffect(floatArrayOf(12f, 10f), 0f)
+                val cx = size.width / 2f
+                val cy = size.height / 2f
+                drawLine(
+                    color = if (nearCenterX) ElectricCyan.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.22f),
+                    start = Offset(cx, 0f),
+                    end = Offset(cx, size.height),
+                    strokeWidth = if (nearCenterX) 1.8.dp.toPx() else 1.dp.toPx(),
+                    pathEffect = if (nearCenterX) null else dash
                 )
-                drawRoundRect(
-                    color = ElectricCyan.copy(alpha = 0.42f),
-                    topLeft = Offset(minLeftPx, safeTopEdge),
-                    size = Size(
-                        width = (containerW - edgeMarginPx * 2f).coerceAtLeast(1f),
-                        height = (safeBottomEdge - safeTopEdge).coerceAtLeast(1f)
-                    ),
-                    cornerRadius = CornerRadius(18.dp.toPx(), 18.dp.toPx()),
-                    style = stroke
+                drawLine(
+                    color = if (nearCenterY) ElectricCyan.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.22f),
+                    start = Offset(0f, cy),
+                    end = Offset(size.width, cy),
+                    strokeWidth = if (nearCenterY) 1.8.dp.toPx() else 1.dp.toPx(),
+                    pathEffect = if (nearCenterY) null else dash
                 )
             }
         }
@@ -264,9 +263,8 @@ fun FloatingPipCameraOverlay(
         val pipWidthDp = with(density) { pipWidthPx.toDp() }
         val pipHeightDp = with(density) { pipHeightPx.toDp() }
 
-        // Smart placement for mini quick-action pill so it NEVER crosses outside the safe zone
-        val spaceBelowPx = safeBottomEdge - (clampedTopPx + pipHeightPx)
-        val spaceAbovePx = clampedTopPx - safeTopEdge
+        val spaceBelowPx = (containerH - edgeMarginPx) - (clampedTopPx + pipHeightPx)
+        val spaceAbovePx = clampedTopPx - edgeMarginPx
         val quickBarPlacement = when {
             spaceBelowPx >= quickBarHeightPx -> QuickBarPlacement.BELOW
             spaceAbovePx >= quickBarHeightPx -> QuickBarPlacement.ABOVE
@@ -276,7 +274,7 @@ fun FloatingPipCameraOverlay(
         val pipLeftInt = clampedLeftPx.roundToInt()
         val pipTopInt = clampedTopPx.roundToInt()
 
-        // Floating Draggable PiP Box
+        // Floating Draggable & Pinch-Resizable PiP Camera Box
         Box(
             modifier = Modifier
                 .offset { IntOffset(pipLeftInt, pipTopInt) }
@@ -292,10 +290,10 @@ fun FloatingPipCameraOverlay(
                         Modifier
                             .clip(RoundedCornerShape(18.dp))
                             .then(
-                                if (showQuickActions || uiState.isReactingNow) {
+                                if (showQuickActions || uiState.isReactingNow || isDraggingPip) {
                                     Modifier.border(
-                                        width = if (uiState.isReactingNow) 2.dp else 1.dp,
-                                        brush = if (uiState.isReactingNow) {
+                                        width = if (uiState.isReactingNow || isDraggingPip) 2.dp else 1.dp,
+                                        brush = if (uiState.isReactingNow || isDraggingPip) {
                                             borderBrush
                                         } else {
                                             Brush.linearGradient(
@@ -314,30 +312,68 @@ fun FloatingPipCameraOverlay(
                     }
                 )
                 .pointerInput(containerW, containerH) {
-                    detectTransformGestures { _, pan, zoom, _ ->
-                        lastDragStampMs = System.currentTimeMillis()
-                        latestOnTransform(
-                            pan.x / containerW,
-                            pan.y / containerH,
-                            zoom,
-                            latestMinX,
-                            latestMaxX,
-                            latestMinY,
-                            latestMaxY,
-                            latestMaxW
-                        )
-                    }
-                }
-                .pointerInput(hasCameraPermission) {
-                    detectTapGestures(
-                        onTap = {
-                            if (!hasCameraPermission) {
-                                onRequestPermissions()
-                            } else {
-                                showQuickActions = !showQuickActions
+                    awaitEachGesture {
+                        var zoom = 1f
+                        var pan = Offset.Zero
+                        var pastTouchSlop = false
+                        val touchSlop = viewConfiguration.touchSlop
+
+                        awaitFirstDown(requireUnconsumed = false)
+                        try {
+                            do {
+                                val event = awaitPointerEvent()
+                                val canceled = event.changes.any { it.isConsumed }
+                                if (!canceled) {
+                                    val zoomChange = event.calculateZoom()
+                                    val panChange = event.calculatePan()
+
+                                    if (!pastTouchSlop) {
+                                        zoom *= zoomChange
+                                        pan += panChange
+                                        val centroidSize = event.calculateCentroidSize(useCurrent = false)
+                                        val zoomMotion = abs(1f - zoom) * centroidSize
+                                        val panMotion = pan.getDistance()
+                                        if (zoomMotion > touchSlop || panMotion > touchSlop || event.changes.size > 1) {
+                                            pastTouchSlop = true
+                                            latestOnDragChanged(true)
+                                        }
+                                    }
+
+                                    if (pastTouchSlop) {
+                                        if (zoomChange != 1f || panChange != Offset.Zero) {
+                                            latestOnTransform(
+                                                panChange.x / containerW,
+                                                panChange.y / containerH,
+                                                zoomChange,
+                                                latestMinX,
+                                                latestMaxX,
+                                                latestMinY,
+                                                latestMaxY,
+                                                latestMaxW
+                                            )
+                                        }
+                                        event.changes.forEach {
+                                            if (it.positionChanged()) {
+                                                it.consume()
+                                            }
+                                        }
+                                    }
+                                }
+                            } while (!canceled && event.changes.any { it.pressed })
+
+                            if (!pastTouchSlop) {
+                                if (!latestHasCamera) {
+                                    latestRequestPerms()
+                                } else {
+                                    showQuickActions = !showQuickActions
+                                }
+                            }
+                        } finally {
+                            if (pastTouchSlop) {
+                                latestOnDragChanged(false)
                             }
                         }
-                    )
+                    }
                 }
                 .testTag("floating_pip_camera_overlay"),
             contentAlignment = Alignment.Center
@@ -388,7 +424,6 @@ fun FloatingPipCameraOverlay(
                             modifier = Modifier.fillMaxSize()
                         )
                     } else {
-                        // Brief warm-up indicator while ML Kit initializes on first frame
                         Surface(
                             color = Color(0xCC0A0D14),
                             shape = RoundedCornerShape(50),
@@ -419,7 +454,7 @@ fun FloatingPipCameraOverlay(
 
             if (quickBarPlacement == QuickBarPlacement.INSIDE_BOTTOM) {
                 AnimatedVisibility(
-                    visible = showQuickActions && hasCameraPermission && !uiState.isRecording,
+                    visible = showQuickActions && hasCameraPermission && !uiState.isRecording && !isDraggingPip,
                     enter = fadeIn(),
                     exit = fadeOut(),
                     modifier = Modifier
@@ -436,7 +471,6 @@ fun FloatingPipCameraOverlay(
             }
         }
 
-        // External quick-actions pill (only when cleanly inside the unobstructed safe zone)
         if (quickBarPlacement != QuickBarPlacement.INSIDE_BOTTOM) {
             val pillWidthApproxPx = with(density) { 126.dp.toPx() }
             val pillX = (clampedLeftPx + (pipWidthPx - pillWidthApproxPx) / 2f)
@@ -446,11 +480,11 @@ fun FloatingPipCameraOverlay(
             val pillY = if (quickBarPlacement == QuickBarPlacement.BELOW) {
                 (clampedTopPx + pipHeightPx + gapPx).roundToInt()
             } else {
-                (clampedTopPx - quickBarHeightPx - gapPx).coerceAtLeast(safeTopEdge).roundToInt()
+                (clampedTopPx - quickBarHeightPx - gapPx).coerceAtLeast(edgeMarginPx).roundToInt()
             }
 
             AnimatedVisibility(
-                visible = showQuickActions && hasCameraPermission && !uiState.isRecording,
+                visible = showQuickActions && hasCameraPermission && !uiState.isRecording && !isDraggingPip,
                 enter = fadeIn(),
                 exit = fadeOut(),
                 modifier = Modifier.offset { IntOffset(pillX, pillY) }

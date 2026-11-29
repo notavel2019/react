@@ -296,6 +296,8 @@ class StudioAudioEngine(private val context: Context) {
             var lastSpeechAtMs = 0L
             var speechStartAtMs = 0L
             var currentlySpeaking = false
+            var lastTelemetryEmitAtMs = 0L
+            var lastEmittedSpeaking = false
 
             try {
                 record.startRecording()
@@ -339,12 +341,16 @@ class StudioAudioEngine(private val context: Context) {
                             }
                         }
 
-                        val normalized = ((smoothedDb + 60f) / 60f).coerceIn(0f, 1f)
-                        _telemetry.value = _telemetry.value.copy(
-                            currentDb = smoothedDb,
-                            normalizedLevel = normalized,
-                            isSpeaking = currentlySpeaking
-                        )
+                        if (currentlySpeaking != lastEmittedSpeaking || now - lastTelemetryEmitAtMs >= 80L) {
+                            lastTelemetryEmitAtMs = now
+                            lastEmittedSpeaking = currentlySpeaking
+                            val normalized = ((smoothedDb + 60f) / 60f).coerceIn(0f, 1f)
+                            _telemetry.value = _telemetry.value.copy(
+                                currentDb = smoothedDb,
+                                normalizedLevel = normalized,
+                                isSpeaking = currentlySpeaking
+                            )
+                        }
 
                         // Safe headphone-only sidetone monitoring (prevents speaker feedback loop)
                         if (track != null && _telemetry.value.hasHeadphones && settings.headphoneMonitoringEnabled) {

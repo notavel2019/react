@@ -112,6 +112,7 @@ class ReactStudioViewModel(
     private var djScrubOriginMs = 0L
     private var wasPlayingBeforeDjScrub = false
     private var lastDjPreviewEmitAtMs = 0L
+    private var seekSettleUntilMs = 0L
 
     // Exact hardware-clocked top-video timeline recorded during active camera capture
     private val recordedSegments = mutableListOf<SourcePlaybackSegment>()
@@ -471,21 +472,49 @@ class ReactStudioViewModel(
         isPlaying: Boolean,
         isBuffering: Boolean,
         positionMs: Long,
-        durationMs: Long
+        durationMs: Long,
+        forcePositionUpdate: Boolean = false
     ) {
+        val now = System.currentTimeMillis()
+        val keepPendingSeekPos = !forcePositionUpdate && now < seekSettleUntilMs
         _uiState.update {
-            it.copy(
-                isPlaying = isPlaying,
-                isBuffering = isBuffering,
-                currentPositionMs = if (it.isDjScrubbing) it.currentPositionMs else positionMs.coerceAtLeast(0L),
-                durationMs = durationMs.coerceAtLeast(0L)
-            )
+            val safeDuration = durationMs.coerceAtLeast(0L)
+            val resolvedPos = if (it.isDjScrubbing || keepPendingSeekPos) {
+                it.currentPositionMs
+            } else {
+                positionMs.coerceAtLeast(0L)
+            }
+            if (
+                it.isPlaying == isPlaying &&
+                it.isBuffering == isBuffering &&
+                it.currentPositionMs == resolvedPos &&
+                it.durationMs == safeDuration
+            ) {
+                it
+            } else {
+                it.copy(
+                    isPlaying = isPlaying,
+                    isBuffering = isBuffering,
+                    currentPositionMs = resolvedPos,
+                    durationMs = safeDuration
+                )
+            }
         }
     }
 
     fun onVideoSizeChanged(width: Int, height: Int) {
         if (width > 0 && height > 0) {
             _uiState.update { it.copy(videoNaturalWidth = width, videoNaturalHeight = height) }
+        }
+    }
+
+    fun pauseVideoForEditing() {
+        autoResumeJob?.cancel()
+        wasPlayingBeforeAutoPause = false
+        val state = _uiState.value
+        if (state.isPlaying || state.isAutoPausedByVoice) {
+            _uiState.update { it.copy(isPlaying = false, isAutoPausedByVoice = false) }
+            _playerCommands.tryEmit(PlayerCommand.Pause)
         }
     }
 
@@ -502,11 +531,24 @@ class ReactStudioViewModel(
     }
 
     fun seekBy(deltaMs: Long) {
-        _playerCommands.tryEmit(PlayerCommand.SeekBy(deltaMs))
+        val state = _uiState.value
+        val dur = state.durationMs.coerceAtLeast(0L)
+        val target = if (dur > 0L) {
+            (state.currentPositionMs + deltaMs).coerceIn(0L, dur)
+        } else {
+            (state.currentPositionMs + deltaMs).coerceAtLeast(0L)
+        }
+        seekSettleUntilMs = System.currentTimeMillis() + 350L
+        _uiState.update { it.copy(currentPositionMs = target) }
+        _playerCommands.tryEmit(PlayerCommand.SeekTo(target))
     }
 
     fun seekTo(positionMs: Long) {
-        _playerCommands.tryEmit(PlayerCommand.SeekTo(positionMs.coerceAtLeast(0L)))
+        val dur = _uiState.value.durationMs.coerceAtLeast(0L)
+        val target = if (dur > 0L) positionMs.coerceIn(0L, dur) else positionMs.coerceAtLeast(0L)
+        seekSettleUntilMs = System.currentTimeMillis() + 350L
+        _uiState.update { it.copy(currentPositionMs = target) }
+        _playerCommands.tryEmit(PlayerCommand.SeekTo(target))
     }
 
     // --- DJ Turntable Scrub & CUE Controls ---
@@ -549,7 +591,7 @@ class ReactStudioViewModel(
             )
         }
         val now = System.currentTimeMillis()
-        if (now - lastDjPreviewEmitAtMs >= 55L) {
+        if (now - lastDjPreviewEmitAtMs >= 110L) {
             lastDjPreviewEmitAtMs = now
             _playerCommands.tryEmit(PlayerCommand.DjScrubPreview(targetMs))
         }
@@ -559,10 +601,12 @@ class ReactStudioViewModel(
         val state = _uiState.value
         val finalPos = state.currentPositionMs.coerceAtLeast(0L)
         val shouldResume = wasPlayingBeforeDjScrub
+        seekSettleUntilMs = System.currentTimeMillis() + 400L
         _uiState.update {
             it.copy(
                 isDjScrubbing = false,
-                djScrubDeltaMs = 0L
+                djScrubDeltaMs = 0L,
+                isPlaying = shouldResume
             )
         }
         _playerCommands.tryEmit(
@@ -585,7 +629,7 @@ class ReactStudioViewModel(
                 )
             }
         } else {
-            _playerCommands.tryEmit(PlayerCommand.SeekTo(existingCue))
+            seekTo(existingCue)
         }
     }
 
@@ -614,10 +658,14 @@ class ReactStudioViewModel(
     // --- Video Framing Controls ---
 
     fun setFramingMode(enabled: Boolean) {
+        if (enabled) {
+            pauseVideoForEditing()
+        }
         _uiState.update { it.copy(isFramingMode = enabled) }
     }
 
     fun updateFramingTransform(zoomFactor: Float, panXFraction: Float, panYFraction: Float) {
+        pauseVideoForEditing()
         _uiState.update { state ->
             val newScale = (state.framing.scale * zoomFactor).coerceIn(0.5f, 4.0f)
             val maxOffset = (newScale * 0.75f).coerceAtLeast(0.65f)
@@ -634,6 +682,7 @@ class ReactStudioViewModel(
     }
 
     fun setFramingScale(scale: Float) {
+        pauseVideoForEditing()
         _uiState.update { state ->
             val clamped = scale.coerceIn(0.5f, 4.0f)
             state.copy(framing = state.framing.copy(scale = clamped))
@@ -715,21 +764,21 @@ class ReactStudioViewModel(
         deltaXFraction: Float,
         deltaYFraction: Float,
         zoomFactor: Float,
-        minCenterX: Float = 0.14f,
-        maxCenterX: Float = 0.86f,
-        minCenterY: Float = 0.16f,
-        maxCenterY: Float = 0.62f,
-        maxWidthFraction: Float = 0.68f
+        minCenterX: Float = 0.08f,
+        maxCenterX: Float = 0.92f,
+        minCenterY: Float = 0.06f,
+        maxCenterY: Float = 0.94f,
+        maxWidthFraction: Float = 0.72f
     ) {
         _uiState.update { state ->
             val current = state.pipOverlay
-            val safeMaxW = maxWidthFraction.coerceIn(0.22f, 0.68f)
-            val safeMinX = minCenterX.coerceIn(0.05f, 0.95f)
-            val safeMaxX = maxCenterX.coerceIn(safeMinX, 0.95f)
-            val safeMinY = minCenterY.coerceIn(0.05f, 0.95f)
-            val safeMaxY = maxCenterY.coerceIn(safeMinY, 0.95f)
+            val safeMaxW = maxWidthFraction.coerceIn(0.20f, 0.72f)
+            val safeMinX = minCenterX.coerceIn(0.04f, 0.96f)
+            val safeMaxX = maxCenterX.coerceIn(safeMinX, 0.96f)
+            val safeMinY = minCenterY.coerceIn(0.04f, 0.96f)
+            val safeMaxY = maxCenterY.coerceIn(safeMinY, 0.96f)
 
-            val newWidth = (current.widthFraction * zoomFactor).coerceIn(0.22f, safeMaxW)
+            val newWidth = (current.widthFraction * zoomFactor).coerceIn(0.20f, safeMaxW)
             val newCenterX = (current.centerXFraction + deltaXFraction).coerceIn(safeMinX, safeMaxX)
             val newCenterY = (current.centerYFraction + deltaYFraction).coerceIn(safeMinY, safeMaxY)
             state.copy(
@@ -751,13 +800,13 @@ class ReactStudioViewModel(
     ) {
         _uiState.update { state ->
             val current = state.pipOverlay
-            val safeMaxW = maxWidthFraction.coerceIn(0.22f, 0.68f)
-            val safeMinX = minCenterX.coerceIn(0.05f, 0.95f)
-            val safeMaxX = maxCenterX.coerceIn(safeMinX, 0.95f)
-            val safeMinY = minCenterY.coerceIn(0.05f, 0.95f)
-            val safeMaxY = maxCenterY.coerceIn(safeMinY, 0.95f)
+            val safeMaxW = maxWidthFraction.coerceIn(0.20f, 0.72f)
+            val safeMinX = minCenterX.coerceIn(0.04f, 0.96f)
+            val safeMaxX = maxCenterX.coerceIn(safeMinX, 0.96f)
+            val safeMinY = minCenterY.coerceIn(0.04f, 0.96f)
+            val safeMaxY = maxCenterY.coerceIn(safeMinY, 0.96f)
 
-            val clampedW = current.widthFraction.coerceIn(0.22f, safeMaxW)
+            val clampedW = current.widthFraction.coerceIn(0.20f, safeMaxW)
             val clampedX = current.centerXFraction.coerceIn(safeMinX, safeMaxX)
             val clampedY = current.centerYFraction.coerceIn(safeMinY, safeMaxY)
             if (

@@ -8,6 +8,8 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
@@ -15,8 +17,10 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -57,12 +61,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -73,12 +74,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.asPaddingValues
-import androidx.compose.foundation.layout.statusBars
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -88,12 +85,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.zIndex
 import androidx.media3.exoplayer.ExoPlayer
 import com.example.R
 import com.example.media.InstagramLinkResolver
 import com.example.model.StudioUiState
 import com.example.model.SubscriptionUiState
 import com.example.model.VideoAspectPreset
+import com.example.model.VideoFramingState
 import com.example.model.VideoSourceType
 import com.example.ui.theme.CoralCrimson
 import com.example.ui.theme.ElectricCyan
@@ -121,29 +120,23 @@ fun TopVideoStage(
     onCycleSpeed: () -> Unit,
     onToggleMute: () -> Unit,
     onToggleFramingMode: (Boolean) -> Unit,
+    onPauseVideoForEditing: () -> Unit,
     onFramingGesture: (Float, Float, Float) -> Unit,
     onFramingScaleChange: (Float) -> Unit,
     onSelectAspectPreset: (VideoAspectPreset) -> Unit,
     onToggleGrid: () -> Unit,
     onResetFraming: () -> Unit,
     bottomOverlayPadding: Dp = 0.dp,
-    pipOverlayContent: (@Composable (safeTopPx: Float, safeBottomPx: Float) -> Unit)? = null,
+    hideChromeForPipDrag: Boolean = false,
+    pipOverlayContent: (@Composable () -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val isInstagramEmbed = uiState.sourceVideoType == VideoSourceType.INSTAGRAM_EMBED
-    val density = LocalDensity.current
-    val statusBarTopPx = with(density) { WindowInsets.statusBars.asPaddingValues().calculateTopPadding().toPx() }
-    val bottomOverlayPaddingPx = with(density) { bottomOverlayPadding.toPx() }
-    var topHeaderHeightPx by remember { mutableIntStateOf(0) }
-    var bottomDeckHeightPx by remember { mutableIntStateOf(0) }
-
-    val effectiveSafeTopPx = if (uiState.sourceVideoUri != null && topHeaderHeightPx > 0) {
-        topHeaderHeightPx.toFloat()
-    } else {
-        statusBarTopPx + with(density) { 58.dp.toPx() }
-    }
-    val hasBottomDeck = uiState.sourceVideoUri != null && (uiState.isFramingMode || !isInstagramEmbed)
-    val effectiveSafeBottomPx = bottomOverlayPaddingPx + if (hasBottomDeck) bottomDeckHeightPx.toFloat() else 0f
+    val chromeAlpha by animateFloatAsState(
+        targetValue = if (hideChromeForPipDrag) 0f else 1f,
+        animationSpec = tween(durationMillis = 150),
+        label = "video_stage_chrome_alpha"
+    )
 
     Box(
         modifier = modifier
@@ -156,40 +149,53 @@ fun TopVideoStage(
                 subscription = uiState.subscription,
                 isFullScreenOverlay = uiState.isFullScreenOverlayMode,
                 bottomOverlayPadding = bottomOverlayPadding,
+                chromeAlpha = chromeAlpha,
+                raisePipAboveChrome = hideChromeForPipDrag,
                 onPickVideo = onPickVideo,
                 onOpenUrlDialog = onOpenUrlDialog,
                 onOpenSubscription = onOpenSubscription,
-                pipOverlayContent = pipOverlayContent?.let { content ->
-                    { content(effectiveSafeTopPx, effectiveSafeBottomPx) }
-                }
+                pipOverlayContent = pipOverlayContent
             )
         } else {
             ActiveVideoViewport(
-                uiState = uiState,
+                sourceVideoUri = uiState.sourceVideoUri,
+                sourceVideoType = uiState.sourceVideoType,
+                videoNaturalWidth = uiState.videoNaturalWidth,
+                videoNaturalHeight = uiState.videoNaturalHeight,
+                framing = uiState.framing,
+                isFramingMode = uiState.isFramingMode,
                 exoPlayer = exoPlayer,
-                onTapVideo = {
-                    if (!uiState.isFramingMode && !isInstagramEmbed) onTogglePlayPause()
-                },
+                onPauseVideoForEditing = onPauseVideoForEditing,
                 onFramingGesture = onFramingGesture
             )
 
-            // Draggable PiP Camera sits strictly ABOVE the video canvas and BELOW all UI controls
-            pipOverlayContent?.invoke(effectiveSafeTopPx, effectiveSafeBottomPx)
+            // PiP Camera sits below controls normally, and rises to top Z while dragging so full canvas is open
+            if (pipOverlayContent != null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .zIndex(if (hideChromeForPipDrag) 10f else 1f)
+                ) {
+                    pipOverlayContent()
+                }
+            }
 
-            // Top Scrim + Video Header Bar
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .align(Alignment.TopCenter)
-                    .onSizeChanged { topHeaderHeightPx = it.height }
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(Color(0xD9080A10), Color.Transparent)
+            // Top Scrim + Video Header Bar (fades away cleanly while moving PiP camera)
+            if (!hideChromeForPipDrag || chromeAlpha > 0.01f) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.TopCenter)
+                        .zIndex(2f)
+                        .graphicsLayer { alpha = chromeAlpha }
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(Color(0xD9080A10), Color.Transparent)
+                            )
                         )
-                    )
-                    .statusBarsPadding()
-                    .padding(horizontal = 10.dp, vertical = 8.dp)
-            ) {
+                        .statusBarsPadding()
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -321,6 +327,7 @@ fun TopVideoStage(
                     }
                 }
             }
+            }
 
             if (uiState.isBuffering && !isInstagramEmbed) {
                 CircularProgressIndicator(
@@ -332,17 +339,15 @@ fun TopVideoStage(
                 )
             }
 
-            // Bottom Overlay: Either Framing Panel OR Playback Controls
+            // Bottom Overlay: Either Framing Panel OR Playback Controls (auto-hides while moving PiP)
             AnimatedVisibility(
-                visible = uiState.isFramingMode,
-                enter = fadeIn(),
-                exit = fadeOut(),
+                visible = uiState.isFramingMode && !hideChromeForPipDrag,
+                enter = fadeIn(tween(150)),
+                exit = fadeOut(tween(150)),
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
+                    .zIndex(2f)
                     .padding(bottom = bottomOverlayPadding)
-                    .onSizeChanged {
-                        if (uiState.isFramingMode) bottomDeckHeightPx = it.height
-                    }
             ) {
                 FramingControlsOverlay(
                     uiState = uiState,
@@ -354,15 +359,13 @@ fun TopVideoStage(
             }
 
             AnimatedVisibility(
-                visible = !uiState.isFramingMode && !isInstagramEmbed,
-                enter = fadeIn(),
-                exit = fadeOut(),
+                visible = !uiState.isFramingMode && !isInstagramEmbed && !hideChromeForPipDrag,
+                enter = fadeIn(tween(150)),
+                exit = fadeOut(tween(150)),
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
+                    .zIndex(2f)
                     .padding(bottom = bottomOverlayPadding)
-                    .onSizeChanged {
-                        if (!uiState.isFramingMode && !isInstagramEmbed) bottomDeckHeightPx = it.height
-                    }
             ) {
                 DjTurntableDeck(
                     uiState = uiState,
@@ -385,13 +388,19 @@ fun TopVideoStage(
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 private fun ActiveVideoViewport(
-    uiState: StudioUiState,
+    sourceVideoUri: String?,
+    sourceVideoType: VideoSourceType,
+    videoNaturalWidth: Int,
+    videoNaturalHeight: Int,
+    framing: VideoFramingState,
+    isFramingMode: Boolean,
     exoPlayer: ExoPlayer,
-    onTapVideo: () -> Unit,
+    onPauseVideoForEditing: () -> Unit,
     onFramingGesture: (Float, Float, Float) -> Unit
 ) {
-    val framing = uiState.framing
-    val isInstagramEmbed = uiState.sourceVideoType == VideoSourceType.INSTAGRAM_EMBED
+    val isInstagramEmbed = sourceVideoType == VideoSourceType.INSTAGRAM_EMBED
+    val latestPauseForEditing by rememberUpdatedState(onPauseVideoForEditing)
+    val latestFramingGesture by rememberUpdatedState(onFramingGesture)
 
     BoxWithConstraints(
         modifier = Modifier
@@ -404,7 +413,7 @@ private fun ActiveVideoViewport(
         val naturalAspect = if (isInstagramEmbed) {
             9f / 16f
         } else {
-            (uiState.videoNaturalWidth.toFloat() / uiState.videoNaturalHeight.toFloat())
+            (videoNaturalWidth.toFloat() / videoNaturalHeight.toFloat())
                 .coerceIn(0.35f, 3.5f)
         }
         val containerAspect = containerW / containerH
@@ -433,7 +442,7 @@ private fun ActiveVideoViewport(
         val fitInside = framing.aspectPreset == VideoAspectPreset.FIT
 
         if (isInstagramEmbed) {
-            val embedUrl = uiState.sourceVideoUri.orEmpty()
+            val embedUrl = sourceVideoUri.orEmpty()
             AndroidView(
                 factory = { ctx ->
                     WebView(ctx).apply {
@@ -475,15 +484,6 @@ private fun ActiveVideoViewport(
                     }
             )
         } else {
-            var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
-
-            DisposableEffect(exoPlayer) {
-                onDispose {
-                    textureViewRef?.let { exoPlayer.clearVideoTextureView(it) }
-                }
-            }
-
-            // Re-apply exact undistorted TextureView GPU transform whenever video size, framing, or quadrant changes
             val currentTransformParams = remember(
                 naturalAspect,
                 fitInside,
@@ -500,10 +500,10 @@ private fun ActiveVideoViewport(
                 )
             }
 
+            // Attach TextureView to ExoPlayer ONCE in factory (NEVER in update!) to eliminate playback stutter
             AndroidView(
                 factory = { ctx ->
                     TextureView(ctx).also { tv ->
-                        textureViewRef = tv
                         tv.tag = currentTransformParams
                         tv.addOnLayoutChangeListener { view, _, _, _, _, _, _, _, _ ->
                             val params = view.tag as? TextureTransformParams ?: return@addOnLayoutChangeListener
@@ -513,45 +513,56 @@ private fun ActiveVideoViewport(
                     }
                 },
                 update = { tv ->
-                    textureViewRef = tv
-                    tv.tag = currentTransformParams
-                    exoPlayer.setVideoTextureView(tv)
-                    applyUndistortedTextureTransform(tv, currentTransformParams)
+                    if (tv.tag != currentTransformParams) {
+                        tv.tag = currentTransformParams
+                        applyUndistortedTextureTransform(tv, currentTransformParams)
+                    }
+                },
+                onRelease = { tv ->
+                    exoPlayer.clearVideoTextureView(tv)
                 },
                 modifier = Modifier.fillMaxSize()
             )
         }
 
         // Direct pinch-zoom & pan layer:
-        // - Always active for ExoPlayer videos (single tap = play/pause, pinch/drag = frame!)
-        // - Active during Framing Mode for Instagram Embeds (so normal taps still control the Reel player)
-        if (!isInstagramEmbed || uiState.isFramingMode) {
+        // Touching, dragging, or pinching the video pauses playback cleanly and NEVER auto-starts Play!
+        if (!isInstagramEmbed || isFramingMode) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .pointerInput(containerW, containerH) {
-                        detectTransformGestures { _, pan, zoom, _ ->
-                            onFramingGesture(
-                                zoom,
-                                pan.x / containerW,
-                                pan.y / containerH
-                            )
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false)
+                            latestPauseForEditing()
+                            do {
+                                val event = awaitPointerEvent()
+                                val canceled = event.changes.any { it.isConsumed }
+                                if (!canceled) {
+                                    val zoomChange = event.calculateZoom()
+                                    val panChange = event.calculatePan()
+                                    if (zoomChange != 1f || panChange != Offset.Zero) {
+                                        latestPauseForEditing()
+                                        latestFramingGesture(
+                                            zoomChange,
+                                            panChange.x / containerW,
+                                            panChange.y / containerH
+                                        )
+                                        event.changes.forEach {
+                                            if (it.positionChanged()) {
+                                                it.consume()
+                                            }
+                                        }
+                                    }
+                                }
+                            } while (!canceled && event.changes.any { it.pressed })
                         }
                     }
-                    .then(
-                        if (!uiState.isFramingMode && !isInstagramEmbed) {
-                            Modifier.pointerInput(Unit) {
-                                detectTapGestures(onTap = { onTapVideo() })
-                            }
-                        } else {
-                            Modifier
-                        }
-                    )
             )
         }
 
         // Optional Aspect Framing Guide & Rule of Thirds Grid in Framing Mode
-        if (uiState.isFramingMode) {
+        if (isFramingMode) {
             val guideAspect = when (framing.aspectPreset) {
                 VideoAspectPreset.RATIO_1_1 -> 1f
                 VideoAspectPreset.RATIO_9_16 -> 9f / 16f
@@ -787,6 +798,8 @@ private fun EmptyVideoStage(
     subscription: SubscriptionUiState,
     isFullScreenOverlay: Boolean,
     bottomOverlayPadding: Dp,
+    chromeAlpha: Float,
+    raisePipAboveChrome: Boolean,
     onPickVideo: () -> Unit,
     onOpenUrlDialog: () -> Unit,
     onOpenSubscription: () -> Unit,
@@ -813,32 +826,46 @@ private fun EmptyVideoStage(
                 )
         )
 
-        // Draggable PiP Camera sits below the interactive empty-stage buttons & badge
-        pipOverlayContent?.invoke()
+        if (pipOverlayContent != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(if (raisePipAboveChrome) 10f else 1f)
+            ) {
+                pipOverlayContent()
+            }
+        }
 
         // Top-right Trial / Pro Plan shortcut chip
-        SubscriptionStatusChip(
-            subscription = subscription,
-            onClick = onOpenSubscription,
-            modifier = Modifier
-                .align(Alignment.TopEnd)
-                .statusBarsPadding()
-                .padding(top = 10.dp, end = 12.dp)
-        )
+        if (!raisePipAboveChrome || chromeAlpha > 0.01f) {
+            SubscriptionStatusChip(
+                subscription = subscription,
+                onClick = onOpenSubscription,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .zIndex(2f)
+                    .graphicsLayer { alpha = chromeAlpha }
+                    .statusBarsPadding()
+                    .padding(top = 10.dp, end = 12.dp)
+            )
+        }
 
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-                .padding(
-                    start = 24.dp,
-                    end = 24.dp,
-                    top = 16.dp,
-                    bottom = 16.dp + bottomOverlayPadding
-                ),
-            verticalArrangement = Arrangement.Center,
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
+        if (!raisePipAboveChrome || chromeAlpha > 0.01f) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(2f)
+                    .graphicsLayer { alpha = chromeAlpha }
+                    .statusBarsPadding()
+                    .padding(
+                        start = 24.dp,
+                        end = 24.dp,
+                        top = 16.dp,
+                        bottom = 16.dp + bottomOverlayPadding
+                    ),
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
             StudioStatusPill(
                 text = if (isFullScreenOverlay) {
                     "FUNDO 9:16 · VÍDEO / REELS"
@@ -911,6 +938,7 @@ private fun EmptyVideoStage(
                     )
                 }
             }
+        }
         }
     }
 }

@@ -10,8 +10,12 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -33,6 +37,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.Headphones
+import androidx.compose.material.icons.rounded.OpenWith
 import androidx.compose.material.icons.rounded.Splitscreen
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.VolumeUp
@@ -67,10 +72,13 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
 import com.example.R
@@ -166,9 +174,26 @@ fun ReactStudioScreen(
     }
 
     val exoPlayer = remember(context) {
-        ExoPlayer.Builder(context).build().apply {
-            repeatMode = Player.REPEAT_MODE_ONE
-        }
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                /* minBufferMs = */ 1_500,
+                /* maxBufferMs = */ 15_000,
+                /* bufferForPlaybackMs = */ 400,
+                /* bufferForPlaybackAfterRebufferMs = */ 800
+            )
+            .setBackBuffer(/* backBufferDurationMs = */ 10_000, /* retainBackBufferFromKeyframe = */ true)
+            .build()
+        val audioAttrs = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build()
+        ExoPlayer.Builder(context)
+            .setLoadControl(loadControl)
+            .setAudioAttributes(audioAttrs, /* handleAudioFocus = */ false)
+            .build()
+            .apply {
+                repeatMode = Player.REPEAT_MODE_ONE
+            }
     }
 
     DisposableEffect(exoPlayer) {
@@ -249,13 +274,14 @@ fun ReactStudioScreen(
         }
     }
 
-    // Load MediaItem into ExoPlayer only when not using Instagram Embed WebView
+    // Load MediaItem into ExoPlayer paused cleanly on frame 0 so user can zoom/position before pressing Play or Record
     LaunchedEffect(uiState.sourceVideoUri, uiState.sourceVideoType) {
         val uriString = uiState.sourceVideoUri
         if (uriString != null && uiState.sourceVideoType != VideoSourceType.INSTAGRAM_EMBED) {
+            exoPlayer.playWhenReady = false
             exoPlayer.setMediaItem(MediaItem.fromUri(uriString))
             exoPlayer.prepare()
-            exoPlayer.playWhenReady = true
+            exoPlayer.seekTo(0L)
             if (exoPlayer.audioSessionId != 0) {
                 viewModel.attachExoPlayerAudioSession(exoPlayer.audioSessionId)
             }
@@ -265,41 +291,54 @@ fun ReactStudioScreen(
         }
     }
 
-    val animatedVideoVolume by animateFloatAsState(
-        targetValue = uiState.effectiveVideoVolume,
-        animationSpec = spring(stiffness = 280f),
-        label = "exo_duck_volume"
-    )
-    LaunchedEffect(animatedVideoVolume) {
-        exoPlayer.volume = animatedVideoVolume.coerceIn(0f, 1f)
+    // Smooth volume ramp inside a coroutine (avoids 60fps top-level Compose recompositions!)
+    LaunchedEffect(uiState.effectiveVideoVolume) {
+        val startVol = exoPlayer.volume.coerceIn(0f, 1f)
+        val targetVol = uiState.effectiveVideoVolume.coerceIn(0f, 1f)
+        val steps = 6
+        for (i in 1..steps) {
+            val fraction = i / steps.toFloat()
+            exoPlayer.volume = (startVol + (targetVol - startVol) * fraction).coerceIn(0f, 1f)
+            delay(20L)
+        }
     }
 
     LaunchedEffect(exoPlayer) {
         viewModel.playerCommands.collect { cmd ->
             when (cmd) {
-                PlayerCommand.Play -> exoPlayer.play()
+                PlayerCommand.Play -> {
+                    if (exoPlayer.playbackState == Player.STATE_IDLE) {
+                        exoPlayer.prepare()
+                    } else if (exoPlayer.playbackState == Player.STATE_ENDED) {
+                        exoPlayer.seekTo(0L)
+                    }
+                    exoPlayer.play()
+                }
                 PlayerCommand.Pause -> exoPlayer.pause()
                 is PlayerCommand.SeekBy -> {
                     val duration = exoPlayer.duration.coerceAtLeast(0L)
                     val target = (exoPlayer.currentPosition + cmd.deltaMs).coerceIn(0L, duration)
-                    exoPlayer.seekTo(target)
-                    viewModel.onPlaybackStateUpdated(
-                        isPlaying = exoPlayer.isPlaying,
-                        isBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING,
-                        positionMs = target,
-                        durationMs = duration
-                    )
-                }
-                is PlayerCommand.SeekTo -> {
-                    val duration = exoPlayer.duration.coerceAtLeast(0L)
-                    val target = cmd.positionMs.coerceIn(0L, duration)
                     exoPlayer.setSeekParameters(SeekParameters.EXACT)
                     exoPlayer.seekTo(target)
                     viewModel.onPlaybackStateUpdated(
                         isPlaying = exoPlayer.isPlaying,
                         isBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING,
                         positionMs = target,
-                        durationMs = duration
+                        durationMs = duration,
+                        forcePositionUpdate = true
+                    )
+                }
+                is PlayerCommand.SeekTo -> {
+                    val duration = exoPlayer.duration.coerceAtLeast(0L)
+                    val target = if (duration > 0L) cmd.positionMs.coerceIn(0L, duration) else cmd.positionMs.coerceAtLeast(0L)
+                    exoPlayer.setSeekParameters(SeekParameters.EXACT)
+                    exoPlayer.seekTo(target)
+                    viewModel.onPlaybackStateUpdated(
+                        isPlaying = exoPlayer.isPlaying,
+                        isBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING,
+                        positionMs = target,
+                        durationMs = duration,
+                        forcePositionUpdate = true
                     )
                 }
                 PlayerCommand.DjScrubStart -> {
@@ -310,12 +349,12 @@ fun ReactStudioScreen(
                 }
                 is PlayerCommand.DjScrubPreview -> {
                     val duration = exoPlayer.duration.coerceAtLeast(0L)
-                    val target = cmd.positionMs.coerceIn(0L, duration)
+                    val target = if (duration > 0L) cmd.positionMs.coerceIn(0L, duration) else cmd.positionMs.coerceAtLeast(0L)
                     exoPlayer.seekTo(target)
                 }
                 is PlayerCommand.DjScrubEnd -> {
                     val duration = exoPlayer.duration.coerceAtLeast(0L)
-                    val target = cmd.positionMs.coerceIn(0L, duration)
+                    val target = if (duration > 0L) cmd.positionMs.coerceIn(0L, duration) else cmd.positionMs.coerceAtLeast(0L)
                     exoPlayer.setSeekParameters(SeekParameters.EXACT)
                     exoPlayer.seekTo(target)
                     if (cmd.resumePlayback) {
@@ -325,7 +364,8 @@ fun ReactStudioScreen(
                         isPlaying = cmd.resumePlayback,
                         isBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING,
                         positionMs = target,
-                        durationMs = duration
+                        durationMs = duration,
+                        forcePositionUpdate = true
                     )
                 }
                 is PlayerCommand.SetSpeed -> {
@@ -335,15 +375,18 @@ fun ReactStudioScreen(
         }
     }
 
+    // Only poll playback timeline while actively playing (zero wasted recompositions when paused!)
     LaunchedEffect(uiState.sourceVideoUri, uiState.sourceVideoType, uiState.isPlaying) {
-        while (uiState.sourceVideoUri != null && uiState.sourceVideoType != VideoSourceType.INSTAGRAM_EMBED) {
-            viewModel.onPlaybackStateUpdated(
-                isPlaying = exoPlayer.isPlaying,
-                isBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING,
-                positionMs = exoPlayer.currentPosition,
-                durationMs = exoPlayer.duration.coerceAtLeast(0L)
-            )
-            delay(200L)
+        if (uiState.sourceVideoUri != null && uiState.sourceVideoType != VideoSourceType.INSTAGRAM_EMBED && uiState.isPlaying) {
+            while (true) {
+                viewModel.onPlaybackStateUpdated(
+                    isPlaying = exoPlayer.isPlaying,
+                    isBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING,
+                    positionMs = exoPlayer.currentPosition,
+                    durationMs = exoPlayer.duration.coerceAtLeast(0L)
+                )
+                delay(200L)
+            }
         }
     }
 
@@ -458,6 +501,7 @@ fun ReactStudioScreen(
                         onCycleSpeed = viewModel::cyclePlaybackSpeed,
                         onToggleMute = viewModel::toggleVideoMute,
                         onToggleFramingMode = viewModel::setFramingMode,
+                        onPauseVideoForEditing = viewModel::pauseVideoForEditing,
                         onFramingGesture = viewModel::updateFramingTransform,
                         onFramingScaleChange = viewModel::setFramingScale,
                         onSelectAspectPreset = viewModel::setAspectPreset,
@@ -496,9 +540,20 @@ fun ReactStudioScreen(
                     )
                 }
             } else {
-                // Full-Screen 9:16 Background Video + Draggable PiP (Square / Circle / AI Cutout)
+                // Full-Screen 9:16 Background Video + Full-Canvas Draggable PiP (Square / Circle / AI Cutout)
                 val density = LocalDensity.current
                 var bottomChromeHeightPx by remember { mutableIntStateOf(0) }
+                var isDraggingPip by remember { mutableStateOf(false) }
+                var isPipPlacementMode by remember { mutableStateOf(false) }
+
+                LaunchedEffect(uiState.isRecording, uiState.layoutMode) {
+                    if (uiState.isRecording) {
+                        isDraggingPip = false
+                        isPipPlacementMode = false
+                    }
+                }
+
+                val hideChromeForPip = isDraggingPip || isPipPlacementMode
                 val measuredBottomPadding = if (bottomChromeHeightPx > 0) {
                     with(density) { bottomChromeHeightPx.toDp() }
                 } else {
@@ -510,7 +565,8 @@ fun ReactStudioScreen(
                         .weight(1f)
                         .fillMaxHeight()
                 ) {
-                    // Layer 1 + 2: Full-screen 9:16 video + PiP Camera strictly underneath Top Header & DJ Deck
+                    // Layer 1 + 2: Full-screen 9:16 video + Full-canvas PiP Camera
+                    // While moving the camera, ALL studio chrome fades out so you can place it anywhere!
                     TopVideoStage(
                         uiState = uiState,
                         exoPlayer = exoPlayer,
@@ -529,19 +585,26 @@ fun ReactStudioScreen(
                         onCycleSpeed = viewModel::cyclePlaybackSpeed,
                         onToggleMute = viewModel::toggleVideoMute,
                         onToggleFramingMode = viewModel::setFramingMode,
+                        onPauseVideoForEditing = viewModel::pauseVideoForEditing,
                         onFramingGesture = viewModel::updateFramingTransform,
                         onFramingScaleChange = viewModel::setFramingScale,
                         onSelectAspectPreset = viewModel::setAspectPreset,
                         onToggleGrid = viewModel::toggleRuleOfThirds,
                         onResetFraming = viewModel::resetFraming,
                         bottomOverlayPadding = measuredBottomPadding,
-                        pipOverlayContent = { safeTopPx, safeBottomPx ->
+                        hideChromeForPipDrag = hideChromeForPip,
+                        pipOverlayContent = {
                             FloatingPipCameraOverlay(
                                 uiState = uiState,
                                 cameraController = cameraController,
                                 hasCameraPermission = hasCameraPermission,
-                                safeTopPx = safeTopPx,
-                                safeBottomPx = safeBottomPx,
+                                isDraggingPip = hideChromeForPip,
+                                onDraggingChanged = { dragging ->
+                                    isDraggingPip = dragging
+                                    if (!dragging) {
+                                        isPipPlacementMode = false
+                                    }
+                                },
                                 onRequestPermissions = ::requestStudioPermissions,
                                 onTransformPip = viewModel::updatePipOverlayTransform,
                                 onClampPipToSafeBounds = viewModel::clampPipOverlayToBounds,
@@ -554,146 +617,209 @@ fun ReactStudioScreen(
                         modifier = Modifier.fillMaxSize()
                     )
 
+                    // Optional compact "Concluir" button only when user explicitly tapped "Posicionar"
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = isPipPlacementMode && !isDraggingPip,
+                        enter = fadeIn(tween(150)),
+                        exit = fadeOut(tween(150)),
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .statusBarsPadding()
+                            .padding(top = 12.dp)
+                    ) {
+                        Surface(
+                            onClick = { isPipPlacementMode = false },
+                            shape = RoundedCornerShape(50),
+                            color = ElectricCyan,
+                            modifier = Modifier.testTag("pip_place_done_button")
+                        ) {
+                            Text(
+                                text = "Arraste a câmera · Concluir",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = StudioVoid,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                            )
+                        }
+                    }
+
                     // Layer 3: Floating Studio HUD + Layout Mode Switcher + Bottom Control Dock
-                    Column(
+                    // Smoothly fades out completely while dragging the PiP camera, then fades right back in!
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = !hideChromeForPip,
+                        enter = fadeIn(tween(150)),
+                        exit = fadeOut(tween(150)),
                         modifier = Modifier
                             .fillMaxWidth()
                             .align(Alignment.BottomCenter)
-                            .onSizeChanged { bottomChromeHeightPx = it.height }
-                            .background(
-                                Brush.verticalGradient(
-                                    colors = listOf(Color.Transparent, Color(0xB8080A10), Color(0xF5080A10))
-                                )
-                            ),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        // Compact status + Audio VU + Mark row
-                        Row(
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
+                                .onSizeChanged { bottomChromeHeightPx = it.height }
+                                .background(
+                                    Brush.verticalGradient(
+                                        colors = listOf(Color.Transparent, Color(0xB8080A10), Color(0xF5080A10))
+                                    )
+                                ),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
+                            // Compact status + Audio VU + Mark + Posicionar row
                             Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                if (uiState.isRecording) {
-                                    StudioStatusPill(
-                                        text = "REC ${formatTimecode(uiState.recordingElapsedMs)}",
-                                        dotColor = CoralCrimson,
-                                        containerColor = Color(0xD910141E),
-                                        borderColor = CoralCrimson
-                                    )
-                                } else if (uiState.isReactingNow) {
-                                    StudioStatusPill(
-                                        text = stringResource(R.string.studio_reacting_badge),
-                                        dotColor = CoralCrimson,
-                                        containerColor = Color(0xD942101C),
-                                        borderColor = CoralCrimson
-                                    )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    if (uiState.isRecording) {
+                                        StudioStatusPill(
+                                            text = "REC ${formatTimecode(uiState.recordingElapsedMs)}",
+                                            dotColor = CoralCrimson,
+                                            containerColor = Color(0xD910141E),
+                                            borderColor = CoralCrimson
+                                        )
+                                    } else if (uiState.isReactingNow) {
+                                        StudioStatusPill(
+                                            text = stringResource(R.string.studio_reacting_badge),
+                                            dotColor = CoralCrimson,
+                                            containerColor = Color(0xD942101C),
+                                            borderColor = CoralCrimson
+                                        )
+                                    }
+
+                                    if (!uiState.isRecording) {
+                                        Surface(
+                                            onClick = { isPipPlacementMode = true },
+                                            shape = RoundedCornerShape(50),
+                                            color = Color(0xCC171D2B),
+                                            modifier = Modifier
+                                                .border(1.dp, ElectricCyan.copy(alpha = 0.45f), RoundedCornerShape(50))
+                                                .testTag("pip_move_camera_button")
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.OpenWith,
+                                                    contentDescription = "Posicionar câmera em tela cheia",
+                                                    tint = ElectricCyan,
+                                                    modifier = Modifier.size(14.dp)
+                                                )
+                                                Text(
+                                                    text = "Mover câmera",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = ElectricCyan
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    if (uiState.sourceVideoUri != null) {
+                                        Surface(
+                                            onClick = { viewModel.addReactionMarker(isAuto = false) },
+                                            shape = RoundedCornerShape(50),
+                                            color = Color(0xCC171D2B),
+                                            modifier = Modifier.testTag("pip_mark_reaction_button")
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.BookmarkAdd,
+                                                    contentDescription = stringResource(R.string.cd_mark_reaction),
+                                                    tint = CoralCrimson,
+                                                    modifier = Modifier.size(14.dp)
+                                                )
+                                                Text(
+                                                    text = if (uiState.reactionMarkers.isEmpty()) {
+                                                        "Marcar"
+                                                    } else {
+                                                        "Marcar (${uiState.reactionMarkers.size})"
+                                                    },
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurface
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
 
-                                if (uiState.sourceVideoUri != null) {
-                                    Surface(
-                                        onClick = { viewModel.addReactionMarker(isAuto = false) },
-                                        shape = RoundedCornerShape(50),
-                                        color = Color(0xCC171D2B),
-                                        modifier = Modifier.testTag("pip_mark_reaction_button")
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.BookmarkAdd,
-                                                contentDescription = stringResource(R.string.cd_mark_reaction),
-                                                tint = CoralCrimson,
-                                                modifier = Modifier.size(14.dp)
-                                            )
-                                            Text(
-                                                text = if (uiState.reactionMarkers.isEmpty()) {
-                                                    "Marcar"
-                                                } else {
-                                                    "Marcar (${uiState.reactionMarkers.size})"
-                                                },
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurface
-                                            )
+                                // Mini VU + Audio shortcut pill
+                                Surface(
+                                    onClick = {
+                                        if (!isWideScreen) {
+                                            viewModel.openSheet(ActiveSheet.AUDIO_CONSOLE)
                                         }
+                                    },
+                                    shape = RoundedCornerShape(50),
+                                    color = Color(0xCC10141E),
+                                    modifier = Modifier
+                                        .border(
+                                            1.dp,
+                                            if (uiState.hasHeadphonesConnected) {
+                                                ElectricCyan.copy(alpha = 0.5f)
+                                            } else {
+                                                SignalAmber.copy(alpha = 0.5f)
+                                            },
+                                            RoundedCornerShape(50)
+                                        )
+                                        .testTag("pip_audio_hud_pill")
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        MiniMicBars(
+                                            levels = uiState.waveformBars,
+                                            isSpeaking = uiState.isSpeaking,
+                                            modifier = Modifier.width(30.dp)
+                                        )
+                                        Icon(
+                                            imageVector = if (uiState.hasHeadphonesConnected) {
+                                                Icons.Rounded.Headphones
+                                            } else {
+                                                Icons.Rounded.VolumeUp
+                                            },
+                                            contentDescription = stringResource(R.string.cd_audio_settings),
+                                            tint = if (uiState.hasHeadphonesConnected) ElectricCyan else SignalAmber,
+                                            modifier = Modifier.size(15.dp)
+                                        )
                                     }
                                 }
                             }
 
-                            // Mini VU + Audio shortcut pill
-                            Surface(
-                                onClick = {
+                            // 4-Mode Layout Switcher Pill (Dividida · Quadrado · Redondo · Recorte)
+                            LayoutModeSelectorBar(
+                                selectedMode = uiState.layoutMode,
+                                onSelectMode = viewModel::setLayoutMode,
+                                modifier = Modifier.padding(horizontal = 10.dp)
+                            )
+
+                            // Shared Studio Control Dock
+                            StudioControlDock(
+                                uiState = uiState,
+                                hasCameraPermission = hasCameraPermission,
+                                onOpenAudioPanel = {
                                     if (!isWideScreen) {
                                         viewModel.openSheet(ActiveSheet.AUDIO_CONSOLE)
                                     }
                                 },
-                                shape = RoundedCornerShape(50),
-                                color = Color(0xCC10141E),
-                                modifier = Modifier
-                                    .border(
-                                        1.dp,
-                                        if (uiState.hasHeadphonesConnected) {
-                                            ElectricCyan.copy(alpha = 0.5f)
-                                        } else {
-                                            SignalAmber.copy(alpha = 0.5f)
-                                        },
-                                        RoundedCornerShape(50)
-                                    )
-                                    .testTag("pip_audio_hud_pill")
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    MiniMicBars(
-                                        levels = uiState.waveformBars,
-                                        isSpeaking = uiState.isSpeaking,
-                                        modifier = Modifier.width(30.dp)
-                                    )
-                                    Icon(
-                                        imageVector = if (uiState.hasHeadphonesConnected) {
-                                            Icons.Rounded.Headphones
-                                        } else {
-                                            Icons.Rounded.VolumeUp
-                                        },
-                                        contentDescription = stringResource(R.string.cd_audio_settings),
-                                        tint = if (uiState.hasHeadphonesConnected) ElectricCyan else SignalAmber,
-                                        modifier = Modifier.size(15.dp)
-                                    )
-                                }
-                            }
+                                onToggleManualReact = viewModel::toggleManualReaction,
+                                onRecordClick = cameraController.onToggleRecording,
+                                onTogglePlayPause = ::handleDockPlayPause,
+                                onOpenTakesPanel = { viewModel.openSheet(ActiveSheet.TAKES_HISTORY) }
+                            )
                         }
-
-                        // 4-Mode Layout Switcher Pill (Dividida · Quadrado · Redondo · Recorte)
-                        LayoutModeSelectorBar(
-                            selectedMode = uiState.layoutMode,
-                            onSelectMode = viewModel::setLayoutMode,
-                            modifier = Modifier.padding(horizontal = 10.dp)
-                        )
-
-                        // Shared Studio Control Dock
-                        StudioControlDock(
-                            uiState = uiState,
-                            hasCameraPermission = hasCameraPermission,
-                            onOpenAudioPanel = {
-                                if (!isWideScreen) {
-                                    viewModel.openSheet(ActiveSheet.AUDIO_CONSOLE)
-                                }
-                            },
-                            onToggleManualReact = viewModel::toggleManualReaction,
-                            onRecordClick = cameraController.onToggleRecording,
-                            onTogglePlayPause = ::handleDockPlayPause,
-                            onOpenTakesPanel = { viewModel.openSheet(ActiveSheet.TAKES_HISTORY) }
-                        )
                     }
                 }
             }
