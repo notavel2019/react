@@ -124,14 +124,19 @@ jobs:
         if: steps.keystore.outputs.has_release_key != 'true'
         env:
           APK_FILE: ${{ steps.version.outputs.apk_file }}
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
         run: |
-          if [[ ! -f debug.keystore && -f debug.keystore.base64 ]]; then
+          if [[ -n "$DEBUG_KEYSTORE_BASE64" ]]; then
+            echo "$DEBUG_KEYSTORE_BASE64" | tr -d '\r\n' | base64 -d > debug.keystore
+            echo "Restored debug.keystore from DEBUG_KEYSTORE_BASE64"
+          elif [[ ! -f debug.keystore && -f debug.keystore.base64 ]]; then
             tr -d '\r\n' < debug.keystore.base64 | base64 -d > debug.keystore
           fi
           if [[ ! -f debug.keystore ]]; then
             keytool -genkeypair -v -keystore debug.keystore -storepass android \
               -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 \
               -validity 10000 -dname "CN=ReactStudio,O=Studio,C=BR"
+            echo "::warning::Generated temporary debug.keystore. Add DEBUG_KEYSTORE_BASE64 secret so Google Sign-In SHA-1 matches Firebase."
           fi
           chmod +x gradlew || true
           if [[ -f ./gradlew ]]; then

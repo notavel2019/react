@@ -40,12 +40,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Crop
-import androidx.compose.material.icons.rounded.FastForward
-import androidx.compose.material.icons.rounded.FastRewind
 import androidx.compose.material.icons.rounded.GridOn
 import androidx.compose.material.icons.rounded.Link
-import androidx.compose.material.icons.rounded.Pause
-import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.Button
@@ -109,9 +105,14 @@ fun TopVideoStage(
     onOpenUrlDialog: () -> Unit,
     onOpenSubscription: () -> Unit,
     onTogglePlayPause: () -> Unit,
-    onRewind: () -> Unit,
-    onForward: () -> Unit,
+    onSeekBy: (Long) -> Unit,
     onSeekTo: (Long) -> Unit,
+    onDjScrubStart: () -> Unit,
+    onDjScrubMove: (Long) -> Unit,
+    onDjScrubEnd: () -> Unit,
+    onDjCueTap: () -> Unit,
+    onDjCueLongPress: () -> Unit,
+    onToggleDjExpanded: () -> Unit,
     onCycleSpeed: () -> Unit,
     onToggleMute: () -> Unit,
     onToggleFramingMode: (Boolean) -> Unit,
@@ -331,12 +332,17 @@ fun TopVideoStage(
                     .align(Alignment.BottomCenter)
                     .padding(bottom = bottomOverlayPadding)
             ) {
-                PlaybackTransportBar(
+                DjTurntableDeck(
                     uiState = uiState,
                     onTogglePlayPause = onTogglePlayPause,
-                    onRewind = onRewind,
-                    onForward = onForward,
+                    onSeekBy = onSeekBy,
                     onSeekTo = onSeekTo,
+                    onDjScrubStart = onDjScrubStart,
+                    onDjScrubMove = onDjScrubMove,
+                    onDjScrubEnd = onDjScrubEnd,
+                    onDjCueTap = onDjCueTap,
+                    onDjCueLongPress = onDjCueLongPress,
+                    onToggleDjExpanded = onToggleDjExpanded,
                     onCycleSpeed = onCycleSpeed
                 )
             }
@@ -740,167 +746,6 @@ private fun FramingControlsOverlay(
                 style = StudioMonoStyle,
                 color = ElectricCyan
             )
-        }
-    }
-}
-
-@Composable
-private fun PlaybackTransportBar(
-    uiState: StudioUiState,
-    onTogglePlayPause: () -> Unit,
-    onRewind: () -> Unit,
-    onForward: () -> Unit,
-    onSeekTo: (Long) -> Unit,
-    onCycleSpeed: () -> Unit
-) {
-    val duration = uiState.durationMs.coerceAtLeast(1L)
-    var isDragging by remember { mutableStateOf(false) }
-    var dragFraction by remember { mutableFloatStateOf(0f) }
-    val progress = if (isDragging) {
-        dragFraction
-    } else {
-        (uiState.currentPositionMs.toFloat() / duration.toFloat()).coerceIn(0f, 1f)
-    }
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(
-                Brush.verticalGradient(
-                    colors = listOf(Color.Transparent, Color(0xCC080A10), Color(0xF2080A10))
-                )
-            )
-            .padding(horizontal = 12.dp, vertical = 6.dp)
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(28.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Slider(
-                value = progress,
-                onValueChange = { value ->
-                    isDragging = true
-                    dragFraction = value
-                },
-                onValueChangeFinished = {
-                    isDragging = false
-                    onSeekTo((dragFraction * duration).toLong())
-                },
-                colors = SliderDefaults.colors(
-                    thumbColor = ElectricCyan,
-                    activeTrackColor = ElectricCyan,
-                    inactiveTrackColor = Color(0x66A0AEC6)
-                ),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("video_scrubber_slider")
-            )
-
-            if (uiState.reactionMarkers.isNotEmpty() && uiState.durationMs > 0L) {
-                Canvas(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(10.dp)
-                        .padding(horizontal = 10.dp)
-                ) {
-                    uiState.reactionMarkers.forEach { marker ->
-                        val frac = (marker.videoPositionMs.toFloat() / duration.toFloat()).coerceIn(0f, 1f)
-                        drawCircle(
-                            color = CoralCrimson,
-                            radius = 3.5.dp.toPx(),
-                            center = Offset(size.width * frac, size.height / 2f)
-                        )
-                    }
-                }
-            }
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Text(
-                text = "${formatTimecode(uiState.currentPositionMs)} / ${formatTimecode(uiState.durationMs)}",
-                style = StudioMonoStyle,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                IconButton(
-                    onClick = onRewind,
-                    modifier = Modifier
-                        .size(44.dp)
-                        .minimumInteractiveComponentSize()
-                        .clip(CircleShape)
-                        .background(Color(0x99171D2B))
-                        .testTag("video_rewind_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.FastRewind,
-                        contentDescription = stringResource(R.string.cd_rewind),
-                        tint = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(22.dp)
-                    )
-                }
-
-                IconButton(
-                    onClick = onTogglePlayPause,
-                    modifier = Modifier
-                        .size(48.dp)
-                        .minimumInteractiveComponentSize()
-                        .clip(CircleShape)
-                        .background(ElectricCyan)
-                        .testTag("video_play_pause_button")
-                ) {
-                    Icon(
-                        imageVector = if (uiState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                        contentDescription = stringResource(
-                            if (uiState.isPlaying) R.string.cd_pause else R.string.cd_play
-                        ),
-                        tint = StudioVoid,
-                        modifier = Modifier.size(26.dp)
-                    )
-                }
-
-                IconButton(
-                    onClick = onForward,
-                    modifier = Modifier
-                        .size(44.dp)
-                        .minimumInteractiveComponentSize()
-                        .clip(CircleShape)
-                        .background(Color(0x99171D2B))
-                        .testTag("video_forward_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.FastForward,
-                        contentDescription = stringResource(R.string.cd_forward),
-                        tint = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(22.dp)
-                    )
-                }
-            }
-
-            Surface(
-                onClick = onCycleSpeed,
-                shape = RoundedCornerShape(10.dp),
-                color = Color(0xCC171D2B),
-                modifier = Modifier
-                    .minimumInteractiveComponentSize()
-                    .testTag("video_speed_button")
-            ) {
-                Text(
-                    text = "${uiState.playbackSpeed}x",
-                    style = StudioMonoStyle,
-                    color = ElectricCyan,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                )
-            }
         }
     }
 }

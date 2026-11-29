@@ -99,7 +99,11 @@ private fun ReactStudioAppRoot() {
 
     val user = currentUser
     if (user == null) {
-        AuthGateScreen()
+        AuthGateScreen(
+            onSignedIn = { signedInUser ->
+                currentUser = signedInUser
+            }
+        )
     } else {
         // Scope entire Studio screen & ViewModel strictly to user.uid so switching accounts
         // never leaks listeners or admin state between Google accounts.

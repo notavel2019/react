@@ -66,6 +66,9 @@ sealed class PlayerCommand {
     data object Pause : PlayerCommand()
     data class SeekBy(val deltaMs: Long) : PlayerCommand()
     data class SeekTo(val positionMs: Long) : PlayerCommand()
+    data object DjScrubStart : PlayerCommand()
+    data class DjScrubPreview(val positionMs: Long) : PlayerCommand()
+    data class DjScrubEnd(val positionMs: Long, val resumePlayback: Boolean) : PlayerCommand()
     data class SetSpeed(val speed: Float) : PlayerCommand()
 }
 
@@ -106,6 +109,9 @@ class ReactStudioViewModel(
     private var lastAutoMarkerAtMs = 0L
     private var wasPlayingBeforeAutoPause = false
     private var lastSpeakingState = false
+    private var djScrubOriginMs = 0L
+    private var wasPlayingBeforeDjScrub = false
+    private var lastDjPreviewEmitAtMs = 0L
 
     // Exact hardware-clocked top-video timeline recorded during active camera capture
     private val recordedSegments = mutableListOf<SourcePlaybackSegment>()
@@ -389,6 +395,9 @@ class ReactStudioViewModel(
                 sourceVideoTitle = title,
                 currentPositionMs = 0L,
                 durationMs = 0L,
+                djCuePositionMs = null,
+                isDjScrubbing = false,
+                djScrubDeltaMs = 0L,
                 isAutoPausedByVoice = false,
                 isManualReacting = false,
                 framing = it.framing.copy(
@@ -468,7 +477,7 @@ class ReactStudioViewModel(
             it.copy(
                 isPlaying = isPlaying,
                 isBuffering = isBuffering,
-                currentPositionMs = positionMs.coerceAtLeast(0L),
+                currentPositionMs = if (it.isDjScrubbing) it.currentPositionMs else positionMs.coerceAtLeast(0L),
                 durationMs = durationMs.coerceAtLeast(0L)
             )
         }
@@ -498,6 +507,96 @@ class ReactStudioViewModel(
 
     fun seekTo(positionMs: Long) {
         _playerCommands.tryEmit(PlayerCommand.SeekTo(positionMs.coerceAtLeast(0L)))
+    }
+
+    // --- DJ Turntable Scrub & CUE Controls ---
+
+    fun toggleDjDeckExpanded() {
+        _uiState.update { it.copy(isDjDeckExpanded = !it.isDjDeckExpanded) }
+    }
+
+    fun onDjScrubStart() {
+        autoResumeJob?.cancel()
+        wasPlayingBeforeAutoPause = false
+        val state = _uiState.value
+        djScrubOriginMs = state.currentPositionMs.coerceAtLeast(0L)
+        wasPlayingBeforeDjScrub = state.isPlaying
+        lastDjPreviewEmitAtMs = 0L
+        _uiState.update {
+            it.copy(
+                isDjScrubbing = true,
+                djScrubDeltaMs = 0L,
+                isAutoPausedByVoice = false
+            )
+        }
+        _playerCommands.tryEmit(PlayerCommand.DjScrubStart)
+    }
+
+    fun onDjScrubMove(deltaFromStartMs: Long) {
+        val state = _uiState.value
+        val maxDur = state.durationMs.coerceAtLeast(0L)
+        val targetMs = if (maxDur > 0L) {
+            (djScrubOriginMs + deltaFromStartMs).coerceIn(0L, maxDur)
+        } else {
+            (djScrubOriginMs + deltaFromStartMs).coerceAtLeast(0L)
+        }
+        val actualDelta = targetMs - djScrubOriginMs
+        _uiState.update {
+            it.copy(
+                isDjScrubbing = true,
+                currentPositionMs = targetMs,
+                djScrubDeltaMs = actualDelta
+            )
+        }
+        val now = System.currentTimeMillis()
+        if (now - lastDjPreviewEmitAtMs >= 55L) {
+            lastDjPreviewEmitAtMs = now
+            _playerCommands.tryEmit(PlayerCommand.DjScrubPreview(targetMs))
+        }
+    }
+
+    fun onDjScrubEnd() {
+        val state = _uiState.value
+        val finalPos = state.currentPositionMs.coerceAtLeast(0L)
+        val shouldResume = wasPlayingBeforeDjScrub
+        _uiState.update {
+            it.copy(
+                isDjScrubbing = false,
+                djScrubDeltaMs = 0L
+            )
+        }
+        _playerCommands.tryEmit(
+            PlayerCommand.DjScrubEnd(
+                positionMs = finalPos,
+                resumePlayback = shouldResume
+            )
+        )
+    }
+
+    fun onDjCueTap() {
+        val state = _uiState.value
+        val existingCue = state.djCuePositionMs
+        if (existingCue == null) {
+            val pos = state.currentPositionMs.coerceAtLeast(0L)
+            _uiState.update {
+                it.copy(
+                    djCuePositionMs = pos,
+                    statusToast = "Ponto CUE marcado! Toque novamente para voltar a este momento."
+                )
+            }
+        } else {
+            _playerCommands.tryEmit(PlayerCommand.SeekTo(existingCue))
+        }
+    }
+
+    fun onDjCueLongPress() {
+        val pos = _uiState.value.currentPositionMs.coerceAtLeast(0L)
+        _uiState.update {
+            it.copy(
+                djCuePositionMs = pos,
+                statusToast = "Novo ponto CUE salvo neste instante!"
+            )
+        }
     }
 
     fun cyclePlaybackSpeed() {
@@ -770,7 +869,7 @@ class ReactStudioViewModel(
         } else {
             activeSegLastSourceMs + deltaRecMs
         }
-        val jumped = !isPausedNow && !activeSegIsPaused && abs(liveSourcePositionMs - expectedSourcePos) > 650L
+        val jumped = !isPausedNow && !activeSegIsPaused && abs(liveSourcePositionMs - expectedSourcePos) > 400L
         val stateChanged = isPausedNow != activeSegIsPaused
 
         if (stateChanged || jumped) {

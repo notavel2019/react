@@ -69,6 +69,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
 import com.example.R
 import com.example.model.ActiveSheet
 import com.example.model.AudioPanelTab
@@ -281,9 +282,36 @@ fun ReactStudioScreen(
                 is PlayerCommand.SeekTo -> {
                     val duration = exoPlayer.duration.coerceAtLeast(0L)
                     val target = cmd.positionMs.coerceIn(0L, duration)
+                    exoPlayer.setSeekParameters(SeekParameters.EXACT)
                     exoPlayer.seekTo(target)
                     viewModel.onPlaybackStateUpdated(
                         isPlaying = exoPlayer.isPlaying,
+                        isBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING,
+                        positionMs = target,
+                        durationMs = duration
+                    )
+                }
+                PlayerCommand.DjScrubStart -> {
+                    exoPlayer.setSeekParameters(SeekParameters.CLOSEST_SYNC)
+                    if (exoPlayer.isPlaying) {
+                        exoPlayer.pause()
+                    }
+                }
+                is PlayerCommand.DjScrubPreview -> {
+                    val duration = exoPlayer.duration.coerceAtLeast(0L)
+                    val target = cmd.positionMs.coerceIn(0L, duration)
+                    exoPlayer.seekTo(target)
+                }
+                is PlayerCommand.DjScrubEnd -> {
+                    val duration = exoPlayer.duration.coerceAtLeast(0L)
+                    val target = cmd.positionMs.coerceIn(0L, duration)
+                    exoPlayer.setSeekParameters(SeekParameters.EXACT)
+                    exoPlayer.seekTo(target)
+                    if (cmd.resumePlayback) {
+                        exoPlayer.play()
+                    }
+                    viewModel.onPlaybackStateUpdated(
+                        isPlaying = cmd.resumePlayback,
                         isBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING,
                         positionMs = target,
                         durationMs = duration
@@ -396,9 +424,14 @@ fun ReactStudioScreen(
                         onOpenUrlDialog = { viewModel.openSheet(ActiveSheet.VIDEO_URL_DIALOG) },
                         onOpenSubscription = { viewModel.openSheet(ActiveSheet.SUBSCRIPTION) },
                         onTogglePlayPause = viewModel::togglePlayPause,
-                        onRewind = { viewModel.seekBy(-5_000L) },
-                        onForward = { viewModel.seekBy(5_000L) },
+                        onSeekBy = viewModel::seekBy,
                         onSeekTo = viewModel::seekTo,
+                        onDjScrubStart = viewModel::onDjScrubStart,
+                        onDjScrubMove = viewModel::onDjScrubMove,
+                        onDjScrubEnd = viewModel::onDjScrubEnd,
+                        onDjCueTap = viewModel::onDjCueTap,
+                        onDjCueLongPress = viewModel::onDjCueLongPress,
+                        onToggleDjExpanded = viewModel::toggleDjDeckExpanded,
                         onCycleSpeed = viewModel::cyclePlaybackSpeed,
                         onToggleMute = viewModel::toggleVideoMute,
                         onToggleFramingMode = viewModel::setFramingMode,
@@ -453,9 +486,14 @@ fun ReactStudioScreen(
                         onOpenUrlDialog = { viewModel.openSheet(ActiveSheet.VIDEO_URL_DIALOG) },
                         onOpenSubscription = { viewModel.openSheet(ActiveSheet.SUBSCRIPTION) },
                         onTogglePlayPause = viewModel::togglePlayPause,
-                        onRewind = { viewModel.seekBy(-5_000L) },
-                        onForward = { viewModel.seekBy(5_000L) },
+                        onSeekBy = viewModel::seekBy,
                         onSeekTo = viewModel::seekTo,
+                        onDjScrubStart = viewModel::onDjScrubStart,
+                        onDjScrubMove = viewModel::onDjScrubMove,
+                        onDjScrubEnd = viewModel::onDjScrubEnd,
+                        onDjCueTap = viewModel::onDjCueTap,
+                        onDjCueLongPress = viewModel::onDjCueLongPress,
+                        onToggleDjExpanded = viewModel::toggleDjDeckExpanded,
                         onCycleSpeed = viewModel::cyclePlaybackSpeed,
                         onToggleMute = viewModel::toggleVideoMute,
                         onToggleFramingMode = viewModel::setFramingMode,
@@ -464,7 +502,7 @@ fun ReactStudioScreen(
                         onSelectAspectPreset = viewModel::setAspectPreset,
                         onToggleGrid = viewModel::toggleRuleOfThirds,
                         onResetFraming = viewModel::resetFraming,
-                        bottomOverlayPadding = 166.dp,
+                        bottomOverlayPadding = 176.dp,
                         modifier = Modifier.fillMaxSize()
                     )
 

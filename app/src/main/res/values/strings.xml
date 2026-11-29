@@ -152,4 +152,14 @@
     <string name="admin_play_policy_note">Política Google Play: use a liberação apenas para seu uso pessoal, equipe ou testadores de cortesia (nunca cobre assinaturas fora da Google Play).</string>
     <string name="admin_empty_rules">Nenhuma conta gerenciada ainda. Adicione um e-mail acima para liberar ou bloquear instantaneamente.</string>
     <string name="cd_remove_rule">Remover regra de acesso</string>
+
+    <!-- DJ Turntable Video Controller -->
+    <string name="dj_mode_label">DJ</string>
+    <string name="dj_hint_scratch">Gire o disco ou arraste para avançar/voltar</string>
+    <string name="dj_cue_label">CUE</string>
+    <string name="cd_dj_jog_wheel">Disco DJ para avançar, voltar ou pausar vídeo</string>
+    <string name="cd_dj_toggle">Expandir ou recolher controle DJ</string>
+    <string name="cd_dj_cue">Marcar ou voltar ao ponto CUE do vídeo</string>
+    <string name="cd_dj_rewind_short">Voltar 1 segundo</string>
+    <string name="cd_dj_forward_short">Avançar 1 segundo</string>
 </resources>

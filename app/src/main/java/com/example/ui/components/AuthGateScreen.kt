@@ -1,6 +1,8 @@
 package com.example.ui.components
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
 import androidx.compose.foundation.background
@@ -26,6 +28,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccountCircle
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.WarningAmber
@@ -34,6 +37,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -41,12 +45,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -65,33 +71,39 @@ import com.example.ui.theme.StudioOutlineSubtle
 import com.example.ui.theme.StudioSurface
 import com.example.ui.theme.StudioSurfaceElevated
 import com.example.ui.theme.StudioVoid
+import com.google.firebase.auth.FirebaseUser
 import kotlinx.coroutines.launch
 
 @Composable
-fun AuthGateScreen() {
+fun AuthGateScreen(
+    onSignedIn: (FirebaseUser) -> Unit
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var isLoading by remember { mutableStateOf(true) }
+    var autoAttempted by rememberSaveable { mutableStateOf(false) }
+    var isLoading by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var diagnosticSha1 by remember { mutableStateOf<String?>(null) }
+    var shaCopied by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
-        val activity = context.findAuthActivity()
-        if (activity != null) {
-            when (val outcome = GoogleAuthHelper.attemptAutoSignIn(activity)) {
-                is GoogleSignInOutcome.Success -> {
-                    // Firebase AuthStateListener in MainActivity transitions automatically
-                }
-                GoogleSignInOutcome.Cancelled,
-                GoogleSignInOutcome.NoSavedAccount -> {
-                    isLoading = false
-                }
-                is GoogleSignInOutcome.Error -> {
-                    isLoading = false
-                    errorMessage = outcome.message
-                }
+        if (autoAttempted) return@LaunchedEffect
+        autoAttempted = true
+        val activity = context.findAuthActivity() ?: return@LaunchedEffect
+        isLoading = true
+        when (val outcome = GoogleAuthHelper.attemptAutoSignIn(activity)) {
+            is GoogleSignInOutcome.Success -> {
+                onSignedIn(outcome.user)
             }
-        } else {
-            isLoading = false
+            GoogleSignInOutcome.Cancelled,
+            GoogleSignInOutcome.NoSavedAccount -> {
+                isLoading = false
+            }
+            is GoogleSignInOutcome.Error -> {
+                isLoading = false
+                errorMessage = outcome.message
+                diagnosticSha1 = outcome.apkSha1
+            }
         }
     }
 
@@ -164,27 +176,64 @@ fun AuthGateScreen() {
             )
 
             if (!errorMessage.isNullOrBlank()) {
-                Row(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(14.dp))
                         .background(CoralCrimson.copy(alpha = 0.14f))
                         .border(1.dp, CoralCrimson.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
                         .padding(12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.WarningAmber,
-                        contentDescription = null,
-                        tint = CoralCrimson,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Text(
-                        text = errorMessage.orEmpty(),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
+                    Row(
+                        verticalAlignment = Alignment.Top,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.WarningAmber,
+                            contentDescription = null,
+                            tint = CoralCrimson,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Text(
+                            text = errorMessage.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                    if (!diagnosticSha1.isNullOrBlank()) {
+                        Text(
+                            text = "SHA-1 deste APK:\n${diagnosticSha1.orEmpty()}",
+                            style = StudioMonoStyle,
+                            color = SignalAmber
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText("APK SHA-1", diagnosticSha1))
+                                shaCopied = true
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            border = ButtonDefaults.outlinedButtonBorder(enabled = true).copy(
+                                brush = SolidColor(ElectricCyan.copy(alpha = 0.6f))
+                            ),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier.testTag("copy_sha1_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ContentCopy,
+                                contentDescription = null,
+                                tint = ElectricCyan,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (shaCopied) "SHA-1 copiado!" else "Copiar SHA-1",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = ElectricCyan
+                            )
+                        }
+                    }
                 }
             }
 
@@ -198,9 +247,11 @@ fun AuthGateScreen() {
                     scope.launch {
                         isLoading = true
                         errorMessage = null
+                        diagnosticSha1 = null
+                        shaCopied = false
                         when (val outcome = GoogleAuthHelper.onGoogleSignInClicked(activity)) {
                             is GoogleSignInOutcome.Success -> {
-                                // MainActivity listener picks up authenticated user
+                                onSignedIn(outcome.user)
                             }
                             GoogleSignInOutcome.Cancelled,
                             GoogleSignInOutcome.NoSavedAccount -> {
@@ -209,6 +260,7 @@ fun AuthGateScreen() {
                             is GoogleSignInOutcome.Error -> {
                                 isLoading = false
                                 errorMessage = outcome.message
+                                diagnosticSha1 = outcome.apkSha1
                             }
                         }
                     }
